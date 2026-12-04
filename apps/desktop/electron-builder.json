@@ -43,7 +43,7 @@
       }
     ]
   },
-  "linux": { "target": "AppImage", "category": "Development" },
+  "linux": { "target": "AppImage", "category": "Development", "executableName": "cloudforge" },
   "nsis": {
     "include": "apps/desktop/installer.nsh",
     "artifactName": "Cloudforge-Setup-${version}.${ext}",
