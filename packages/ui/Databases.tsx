@@ -44,7 +44,12 @@ import redisLogo from "./icons/redis-icon.svg";
 import postgresqlLogo from "./icons/postgresql.svg";
 import mysqlLogo from "./icons/mysql-icon.svg";
 import "./databases.css";
-import { DatabaseSnapshots, type SnapshotDesktop } from "./DatabaseSnapshots";
+import {
+  DatabaseBackupProviderCard,
+  DatabaseSnapshots,
+  type SnapshotDesktop,
+} from "./DatabaseSnapshots";
+import type { BackupProvider } from "../shared-types";
 import { DatabaseTCPTutorial } from "./DatabaseTCPTutorial";
 
 const engines = {
@@ -727,6 +732,7 @@ export function Databases({
   allowLANFirewall,
   snapshotDesktop,
   onOpenDriveSettings,
+  onOpenProviderSettings,
   onOpenExternal,
   renderDBeaver,
 }: {
@@ -740,6 +746,7 @@ export function Databases({
   allowLANFirewall?: boolean;
   snapshotDesktop?: SnapshotDesktop;
   onOpenDriveSettings?: () => void;
+  onOpenProviderSettings?: (provider: BackupProvider) => void;
   onOpenExternal?: (url: string) => Promise<void>;
   renderDBeaver?: (database: DBeaverDatabase) => React.ReactNode;
 }) {
@@ -1452,6 +1459,7 @@ export function Databases({
                 request={request}
                 desktop={snapshotDesktop}
                 onOpenDriveSettings={onOpenDriveSettings}
+                onOpenProviderSettings={onOpenProviderSettings}
               />
             )}
           {section === "overview" && (
@@ -1622,6 +1630,18 @@ export function Databases({
                   onSave={(name) => mutate("rename", { name })}
                 />
               </div>
+              {snapshotDesktop && !database.nodeId && (
+                <DatabaseBackupProviderCard
+                  key={`provider:${database.id}`}
+                  databaseId={database.id}
+                  request={request}
+                  onOpenSettings={(provider) =>
+                    onOpenProviderSettings
+                      ? onOpenProviderSettings(provider)
+                      : onOpenDriveSettings?.()
+                  }
+                />
+              )}
             </>
           )}
           {section === "connection" && (

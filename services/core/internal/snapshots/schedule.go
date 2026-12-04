@@ -69,6 +69,18 @@ func normalizeSchedule(v Schedule) (Schedule, error) {
 	return v, nil
 }
 
+func (s *Service) databaseProvider(id string) (string, error) {
+	var raw string
+	err := s.store.DB.QueryRow("SELECT provider FROM snapshot_settings WHERE database_id=?", id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProviderGoogleDrive, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return NormalizeProvider(raw)
+}
+
 func (s *Service) schedule(id string, now time.Time) (Schedule, error) {
 	v := defaultSchedule()
 	var raw string
@@ -145,24 +157,20 @@ func (v Schedule) slot(now time.Time, future bool) (time.Time, bool) {
 }
 
 func (s *Service) scheduled(now time.Time) error {
-	state := s.drive.status()
-	if state.Account == nil || !state.Configured || state.Error == errRevoked.Error() {
-		return nil
-	}
-	rows, err := s.store.DB.Query("SELECT h.id,h.owner,s.settings,s.active_from,s.last_slot FROM snapshot_settings s JOIN hosted_databases h ON h.id=s.database_id WHERE s.paused=0")
+	rows, err := s.store.DB.Query("SELECT h.id,h.owner,s.settings,s.active_from,s.last_slot,s.provider FROM snapshot_settings s JOIN hosted_databases h ON h.id=s.database_id WHERE s.paused=0")
 	if err != nil {
 		return err
 	}
 	type due struct {
-		id, owner    string
-		slot, active int64
+		id, owner, provider string
+		slot, active        int64
 	}
 	var work []due
 	for rows.Next() {
-		var id, owner, raw string
+		var id, owner, raw, providerName string
 		var active int64
 		var last sql.NullInt64
-		if err := rows.Scan(&id, &owner, &raw, &active, &last); err != nil {
+		if err := rows.Scan(&id, &owner, &raw, &active, &last, &providerName); err != nil {
 			rows.Close()
 			return err
 		}
@@ -172,7 +180,7 @@ func (s *Service) scheduled(now time.Time) error {
 		}
 		slot, ok := cfg.slot(now, false)
 		if ok && slot.UnixNano() >= active && (!last.Valid || slot.Unix() > last.Int64) {
-			work = append(work, due{id, owner, slot.Unix(), active})
+			work = append(work, due{id, owner, providerName, slot.Unix(), active})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -181,10 +189,20 @@ func (s *Service) scheduled(now time.Time) error {
 	}
 	rows.Close()
 	for _, item := range work {
+		p, err := s.storage(item.provider)
+		if err != nil {
+			continue
+		}
+		scopeID, err := p.Ready()
+		if err != nil {
+			continue
+		}
 		if !s.databases.SnapshotReady(item.owner, item.id) {
 			continue
 		}
-		_, err := s.start(item.owner, item.id, "Preparando snapshot automático", func(tx *sql.Tx) error {
+		provider := p
+		accountScope := scopeID
+		_, err = s.start(item.owner, item.id, "Preparando snapshot automático", func(tx *sql.Tx) error {
 			change, err := tx.Exec("UPDATE snapshot_settings SET last_slot=? WHERE database_id=? AND paused=0 AND active_from=? AND (last_slot IS NULL OR last_slot < ?)", item.slot, item.id, item.active, item.slot)
 			if err != nil {
 				return err
@@ -193,7 +211,7 @@ func (s *Service) scheduled(now time.Time) error {
 				return databases.ErrConflict
 			}
 			return nil
-		}, func(j *job) error { return s.backup(j, item.owner, item.id, "automatic", state.Account.ID) })
+		}, func(j *job) error { return s.backup(j, item.owner, item.id, "automatic", provider, accountScope) })
 		if err != nil && !errors.Is(err, databases.ErrConflict) {
 			return err
 		}

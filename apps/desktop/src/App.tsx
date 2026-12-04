@@ -35,7 +35,11 @@ import {
   ShieldCheck,
   Terminal,
 } from "lucide-react";
-import type { Project, Snapshot } from "../../../packages/shared-types";
+import type {
+  BackupProvider,
+  Project,
+  Snapshot,
+} from "../../../packages/shared-types";
 import { mergeProjectUsage } from "../../../packages/shared-types/usage";
 import {
   bytes,
@@ -122,7 +126,8 @@ export default function App() {
   }, [locale]);
   const [state, setState] = useState<Snapshot | null>(null),
     [page, setPage] = useState<Page>("overview"),
-    [focusGoogleDrive, setFocusGoogleDrive] = useState(false),
+    [focusBackupProvider, setFocusBackupProvider] =
+      useState<BackupProvider | null>(null),
     [databaseID, setDatabaseID] = useState<string | null>(null),
     [databaseSection, setDatabaseSection] =
       useState<DatabaseSection>("overview"),
@@ -347,7 +352,7 @@ export default function App() {
   const completeMemory = state.projects.every(
     (p) => p.execution.pid === 0 || p.execution.memory !== null,
   );
-  const navigate = (p: Page, focusDrive = false) => {
+  const navigate = (p: Page, focusProvider: BackupProvider | null = null) => {
     if (
       filesDirty &&
       !window.confirm(t("Há alterações não salvas. Sair sem salvar?"))
@@ -355,7 +360,7 @@ export default function App() {
       return;
     setFilesDirty(false);
     setPage(p);
-    setFocusGoogleDrive(focusDrive);
+    setFocusBackupProvider(focusProvider);
     setSelected(null);
     setDatabaseID(null);
   };
@@ -589,7 +594,7 @@ export default function App() {
             </div>
             <div className="sidebar-version">
               <span>Cloudforge</span>
-              <span>v3.0.1</span>
+              <span>v3.1.0</span>
             </div>
           </div>
         </aside>
@@ -871,7 +876,10 @@ export default function App() {
                 section={databaseSection}
                 select={setDatabaseSection}
                 snapshotDesktop={window.cloudforge}
-                onOpenDriveSettings={() => navigate("settings", true)}
+                onOpenDriveSettings={() => navigate("settings", "google_drive")}
+                onOpenProviderSettings={(provider) =>
+                  navigate("settings", provider)
+                }
                 onOpenExternal={window.cloudforge.openExternal}
                 renderDBeaver={(database) => (
                   <DBeaverWorkspace key={database.id} database={database} />
@@ -889,7 +897,7 @@ export default function App() {
               <SettingsPage
                 state={state}
                 onChanged={refresh}
-                focusGoogleDrive={focusGoogleDrive}
+                focusBackupProvider={focusBackupProvider}
               />
             )}
           </main>

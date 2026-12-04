@@ -22,6 +22,7 @@ type Service struct {
 	store                 *persistence.Store
 	databases             *databases.Manager
 	drive                 *drive
+	r2                    *r2Store
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	installation, workDir string
@@ -51,7 +52,7 @@ func New(parent context.Context, store *persistence.Store, manager *databases.Ma
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Service{ctx: ctx, cancel: cancel, store: store, databases: manager, installation: installation, workDir: workDir,
-		drive: newDrive(store, installation), active: map[string]bool{}}
+		drive: newDrive(store, installation), r2: newR2Store(store, installation), active: map[string]bool{}}
 	s.workers.Add(1)
 	go s.run()
 	return s, nil
@@ -232,15 +233,39 @@ func (s *Service) jobStatus(id string) (*Job, error) {
 }
 
 type State struct {
-	Drive     driveState `json:"drive"`
-	Schedule  Schedule   `json:"schedule"`
-	Job       *Job       `json:"job,omitempty"`
-	Snapshots []Snapshot `json:"snapshots"`
-	ListError string     `json:"listError,omitempty"`
+	Provider           string     `json:"provider"`
+	Drive              driveState `json:"drive"`
+	R2                 R2State    `json:"r2"`
+	Schedule           Schedule   `json:"schedule"`
+	Job                *Job       `json:"job,omitempty"`
+	Snapshots          []Snapshot `json:"snapshots"`
+	ListError          string     `json:"listError,omitempty"`
+	SecondaryListError string     `json:"secondaryListError,omitempty"`
+}
+
+func (s *Service) providers() []storageProvider {
+	return []storageProvider{driveProvider{s}, s.r2}
+}
+
+func (s *Service) storage(provider string) (storageProvider, error) {
+	norm, err := NormalizeProvider(provider)
+	if err != nil {
+		return nil, err
+	}
+	switch norm {
+	case ProviderCloudflareR2:
+		return s.r2, nil
+	default:
+		return driveProvider{s}, nil
+	}
 }
 
 func (s *Service) State(ctx context.Context, owner, id string, includeList bool) (State, error) {
 	db, err := s.databases.SnapshotDatabase(owner, id)
+	if err != nil {
+		return State{}, err
+	}
+	activeProvider, err := s.databaseProvider(id)
 	if err != nil {
 		return State{}, err
 	}
@@ -252,34 +277,80 @@ func (s *Service) State(ctx context.Context, owner, id string, includeList bool)
 	if err != nil {
 		return State{}, err
 	}
-	state := State{Drive: s.drive.status(), Schedule: cfg, Job: j}
+	state := State{
+		Provider: activeProvider,
+		Drive:    s.drive.status(),
+		R2:       s.r2.status(),
+		Schedule: cfg,
+		Job:      j,
+	}
 	if !includeList {
 		return state, nil
 	}
 	state.Snapshots = []Snapshot{}
-	if !state.Drive.Configured || state.Drive.Account == nil {
-		return state, nil
-	}
 	s.accountGate.RLock()
 	defer s.accountGate.RUnlock()
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	accountID := state.Drive.Account.ID
-	folder, err := s.folder(ctx, accountID, db, false)
-	if err == nil && folder.ID != "" {
+
+	var merged []Snapshot
+	for _, p := range s.providers() {
+		isActive := p.ID() == activeProvider
+		if isActive {
+			if p.ID() == ProviderGoogleDrive && (!state.Drive.Configured || state.Drive.Account == nil) {
+				continue
+			}
+			if p.ID() == ProviderCloudflareR2 && (!state.R2.Configured || !state.R2.HasCredentials) {
+				continue
+			}
+		}
+		scopeID, readyErr := p.Ready()
+		if readyErr != nil {
+			if isActive {
+				state.ListError = readyErr.Error()
+			}
+			continue
+		}
 		// A stale response may be displayed briefly during maintenance. Never let it overwrite the reconciled cache.
 		s.remote.RLock()
-		items, listErr := s.listFolder(ctx, accountID, folder)
-		if listErr == nil {
-			state.Snapshots, listErr = s.reconcile(ctx, accountID, folder, items)
+		folder, listErr := p.EnsureFolder(ctx, scopeID, db, false)
+		var items []remoteObject
+		if listErr == nil && folder.ID != "" {
+			items, listErr = p.ListFolder(ctx, scopeID, folder)
+			if listErr == nil {
+				list := make([]Snapshot, 0, len(items))
+				for _, item := range items {
+					list = append(list, objectToSnapshot(item, folder.ID, ""))
+				}
+				var recErr error
+				list, recErr = s.reconcileSnapshots(ctx, p.ID(), scopeID, folder.ID, list)
+				if recErr != nil {
+					listErr = recErr
+				} else {
+					merged = append(merged, list...)
+				}
+			}
 		}
 		s.remote.RUnlock()
-		err = listErr
+		if listErr != nil {
+			if isActive {
+				state.ListError = listErr.Error()
+			} else if state.SecondaryListError == "" {
+				state.SecondaryListError = listErr.Error()
+			}
+		}
 	}
-	if err != nil {
-		state.ListError = err.Error()
+	if len(merged) > 0 {
+		slices.SortFunc(merged, func(a, b Snapshot) int {
+			if cmp := b.Created.Compare(a.Created); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(b.RemoteID, a.RemoteID)
+		})
+		state.Snapshots = merged
 	}
 	state.Drive = s.drive.status()
+	state.R2 = s.r2.status()
 	return state, nil
 }
 
@@ -294,6 +365,51 @@ func (s *Service) Disconnect(ctx context.Context) error {
 	return s.drive.disconnect(ctx)
 }
 
+func (s *Service) R2Status() R2State { return s.r2.status() }
+func (s *Service) TestR2(ctx context.Context, input R2ConfigInput) (R2State, error) {
+	return s.r2.Test(ctx, input)
+}
+func (s *Service) ConfigureR2(ctx context.Context, input R2ConfigInput) (R2State, error) {
+	if !s.accountGate.TryLock() {
+		return R2State{}, errors.New("aguarde as operações de backup antes de alterar o Cloudflare R2")
+	}
+	defer s.accountGate.Unlock()
+	return s.r2.Configure(ctx, input)
+}
+func (s *Service) RemoveR2(ctx context.Context) error {
+	if !s.accountGate.TryLock() {
+		return errors.New("aguarde as operações de backup antes de remover o Cloudflare R2")
+	}
+	defer s.accountGate.Unlock()
+	return s.r2.Remove()
+}
+
+func (s *Service) SetProvider(owner, id, provider string) error {
+	norm, err := NormalizeProvider(provider)
+	if err != nil {
+		return err
+	}
+	if norm == ProviderCloudflareR2 {
+		if _, err := s.r2.Ready(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active[id] {
+		return databases.ErrConflict
+	}
+	if _, err := s.databases.SnapshotDatabase(owner, id); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(defaultSchedule())
+	_, err = s.store.DB.Exec(
+		"INSERT INTO snapshot_settings(database_id,settings,active_from,last_slot,paused,provider) VALUES(?,?,?,NULL,0,?) ON CONFLICT(database_id) DO UPDATE SET provider=excluded.provider",
+		id, string(raw), time.Now().UnixNano(), norm,
+	)
+	return err
+}
+
 func (s *Service) connected() (string, error) {
 	state := s.drive.status()
 	if !state.Configured || state.Account == nil {
@@ -306,9 +422,25 @@ func (s *Service) connected() (string, error) {
 }
 
 func (s *Service) SaveSchedule(owner, id string, cfg Schedule, confirm bool) error {
+	return s.SaveScheduleWithProvider(owner, id, cfg, "", confirm)
+}
+
+func (s *Service) SaveScheduleWithProvider(owner, id string, cfg Schedule, provider string, confirm bool) error {
 	cfg, err := normalizeSchedule(cfg)
 	if err != nil {
 		return err
+	}
+	var requestedProvider string
+	if provider != "" {
+		requestedProvider, err = NormalizeProvider(provider)
+		if err != nil {
+			return err
+		}
+		if requestedProvider == ProviderCloudflareR2 {
+			if _, err := s.r2.Ready(); err != nil {
+				return err
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -323,45 +455,54 @@ func (s *Service) SaveSchedule(owner, id string, cfg Schedule, confirm bool) err
 	if err != nil {
 		return err
 	}
+	targetProvider, err := s.databaseProvider(id)
+	if err != nil {
+		return err
+	}
+	if requestedProvider != "" {
+		targetProvider = requestedProvider
+	}
 	changed := before.Frequency != cfg.Frequency || !slices.Equal(before.Days, cfg.Days) || !slices.Equal(before.Times, cfg.Times)
 	raw, _ := json.Marshal(cfg)
-	q := "INSERT INTO snapshot_settings(database_id,settings,active_from) VALUES(?,?,?) ON CONFLICT(database_id) DO UPDATE SET settings=excluded.settings"
+	q := "INSERT INTO snapshot_settings(database_id,settings,active_from,provider) VALUES(?,?,?,?) ON CONFLICT(database_id) DO UPDATE SET settings=excluded.settings,provider=excluded.provider"
 	if changed {
 		q += ",active_from=excluded.active_from,last_slot=NULL"
 	}
 	active := time.Now().UnixNano()
 	if cfg.Limit >= before.Limit {
-		_, err = s.store.DB.Exec(q, id, string(raw), active)
+		_, err = s.store.DB.Exec(q, id, string(raw), active, targetProvider)
 		return err
 	}
 	if !confirm {
 		return errors.New("confirme a exclusão das versões acima do novo limite")
 	}
-	accountID, err := s.connected()
-	save := func(tx *sql.Tx, accountID string) error {
-		if _, err := tx.Exec(q, id, string(raw), active); err != nil {
+	p, err := s.storage(targetProvider)
+	if err != nil {
+		return err
+	}
+	scopeID, readyErr := p.Ready()
+	save := func(tx *sql.Tx, scope string) error {
+		if _, err := tx.Exec(q, id, string(raw), active, targetProvider); err != nil {
 			return err
 		}
-		return markRetention(tx, id, accountID)
+		return markRetention(tx, id, p.ID(), scope)
 	}
-	if err != nil {
-		if account := s.drive.status().Account; account != nil {
-			accountID = account.ID
-		}
+	if readyErr != nil {
+		scopeID = p.ConfiguredScope()
 		tx, err := s.store.DB.BeginTx(s.ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if err := save(tx, accountID); err != nil {
+		if err := save(tx, scopeID); err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
 	_, err = s.startLocked(owner, id, "Verificando a retenção", func(tx *sql.Tx) error {
-		return save(tx, accountID)
+		return save(tx, scopeID)
 	}, func(j *job) error {
-		return s.runRetention(j, accountID, db)
+		return s.runRetention(j, p, scopeID, db)
 	})
 	return err
 }
@@ -386,21 +527,35 @@ func (s *Service) SetAutomatic(owner, id string, enabled bool) error {
 }
 
 func (s *Service) StartBackup(owner, id string) (Job, error) {
-	accountID, err := s.connected()
+	provider, err := s.databaseProvider(id)
+	if err != nil {
+		return Job{}, err
+	}
+	p, err := s.storage(provider)
+	if err != nil {
+		return Job{}, err
+	}
+	scopeID, err := p.Ready()
 	if err != nil {
 		return Job{}, err
 	}
 	return s.start(owner, id, "Preparando snapshot", nil, func(j *job) error {
-		return s.backup(j, owner, id, "manual", accountID)
+		return s.backup(j, owner, id, "manual", p, scopeID)
 	})
 }
 
-func (s *Service) backup(j *job, owner, id, mode, accountID string) error {
+func (s *Service) backup(j *job, owner, id, mode string, p storageProvider, scopeID string) error {
 	ctx := j.ctx
 	s.accountGate.RLock()
 	defer s.accountGate.RUnlock()
-	if _, err := s.drive.accessToken(ctx, accountID, ""); err != nil {
-		return err
+	if p.ID() == ProviderGoogleDrive {
+		if _, err := s.drive.accessToken(ctx, scopeID, ""); err != nil {
+			return err
+		}
+	} else {
+		if _, _, err := s.r2.requireScope(scopeID); err != nil {
+			return err
+		}
 	}
 	db, release, err := s.reserve(ctx, owner, id)
 	if err != nil {
@@ -432,7 +587,7 @@ func (s *Service) backup(j *job, owner, id, mode, accountID string) error {
 	if err != nil || sum.Size == 0 {
 		return errors.New("o dump gerado está vazio ou não pôde ser verificado")
 	}
-	folder, err := s.folder(ctx, accountID, db.Instance, true)
+	folder, err := p.EnsureFolder(ctx, scopeID, db.Instance, true)
 	if err != nil {
 		return err
 	}
@@ -440,39 +595,32 @@ func (s *Service) backup(j *job, owner, id, mode, accountID string) error {
 	name := "snapshot_" + s.localNow().Format("2006-01-02_15-04") + "." + format
 	props := map[string]string{"cfKind": "snapshot", "installation": s.installation, "database": id, "engine": db.Engine,
 		"snapshot": j.ID, "mode": mode, "format": format, "version": version, "sha256": sum.SHA256, "md5": sum.MD5}
-	meta := map[string]any{"name": name, "mimeType": "application/octet-stream", "parents": []string{folder.ID}, "appProperties": props}
-	if err := markRetention(s.store.DB, id, accountID); err != nil {
+	if err := markRetention(s.store.DB, id, p.ID(), scopeID); err != nil {
 		return err
 	}
-	j.stage("Enviando ao Google Drive")
-	item, err := s.drive.upload(ctx, accountID, file, sum.Size, meta, j.progress)
-	if err != nil && (errors.Is(err, errUploadInterrupted) || errors.Is(err, errDriveNetwork)) {
-		found, lookupErr := s.drive.list(ctx, accountID, qvalue(folder.ID)+" in parents and "+property("snapshot", j.ID))
-		if lookupErr == nil && len(found) == 1 {
-			item, err = found[0], nil
-		}
-	}
+	j.stage("Enviando ao " + p.DisplayName())
+	obj, err := p.Upload(ctx, scopeID, folder, name, file, sum, props, j.progress)
 	if err != nil {
 		return err
-	}
-	if _, valid := fileSnapshot(item, folder, ""); !valid || item.Size != sum.Size || item.MD5 != sum.MD5 ||
-		item.Props["sha256"] != sum.SHA256 || item.Props["snapshot"] != j.ID {
-		return errors.New("o Drive não confirmou a integridade do novo snapshot")
 	}
 	j.stage("Finalizando snapshot e aplicando retenção")
 	s.remote.Lock()
 	defer s.remote.Unlock()
-	if err := s.retain(ctx, accountID, folder, cfg.Limit, item); err != nil {
-		return jobWarning("Snapshot salvo no Drive. A retenção ficou pendente: " + err.Error())
+	if err := s.retainProvider(ctx, p, scopeID, folder, cfg.Limit, obj); err != nil {
+		return jobWarning("Snapshot salvo no " + p.DisplayName() + ". A retenção ficou pendente: " + err.Error())
 	}
-	if err := s.clearRetention(id, accountID); err != nil {
-		return jobWarning("Snapshot salvo no Drive. O status da retenção ficou pendente.")
+	if err := s.clearRetention(id, p.ID(), scopeID); err != nil {
+		return jobWarning("Snapshot salvo no " + p.DisplayName() + ". O status da retenção ficou pendente.")
 	}
 	j.stage("Snapshot realizado com sucesso")
 	return nil
 }
 
 func (s *Service) StartRestore(owner, id, driveID, localFile, database string, confirm bool) (Job, error) {
+	return s.StartRestoreFrom(owner, id, ProviderGoogleDrive, driveID, localFile, database, confirm)
+}
+
+func (s *Service) StartRestoreFrom(owner, id, provider, remoteID, localFile, database string, confirm bool) (Job, error) {
 	if !confirm {
 		return Job{}, errors.New("confirme a restauração dos dados no banco de destino")
 	}
@@ -484,14 +632,18 @@ func (s *Service) StartRestore(owner, id, driveID, localFile, database string, c
 	if err != nil {
 		return Job{}, err
 	}
-	var accountID, format string
-	if localFile != "" && driveID == "" {
+	var p storageProvider
+	var scopeID, format string
+	if localFile != "" && remoteID == "" {
 		if !filepath.IsAbs(localFile) {
 			return Job{}, errors.New("selecione um arquivo de backup local")
 		}
 		format, err = databases.SnapshotImportFormat(db.Engine, localFile)
-	} else if localFile == "" && driveID != "" {
-		accountID, err = s.connected()
+	} else if localFile == "" && remoteID != "" {
+		p, err = s.storage(provider)
+		if err == nil {
+			scopeID, err = p.Ready()
+		}
 	} else {
 		return Job{}, errors.New("selecione uma origem para o backup")
 	}
@@ -499,11 +651,11 @@ func (s *Service) StartRestore(owner, id, driveID, localFile, database string, c
 		return Job{}, err
 	}
 	return s.start(owner, id, "Preparando restauração", nil, func(j *job) error {
-		return s.restore(j, owner, db, accountID, driveID, localFile, format, database)
+		return s.restore(j, owner, db, p, scopeID, remoteID, localFile, format, database)
 	})
 }
 
-func (s *Service) restore(j *job, owner string, db databases.Instance, accountID, driveID, localFile, format, database string) error {
+func (s *Service) restore(j *job, owner string, db databases.Instance, p storageProvider, scopeID, remoteID, localFile, format, database string) error {
 	dest, release, err := s.reserve(j.ctx, owner, db.ID)
 	if err != nil {
 		return err
@@ -516,18 +668,18 @@ func (s *Service) restore(j *job, owner string, db databases.Instance, accountID
 	defer os.Remove(file.Name())
 	defer file.Close()
 	var version string
-	if driveID != "" {
+	if remoteID != "" {
 		s.accountGate.RLock()
 		defer s.accountGate.RUnlock()
 		s.remote.RLock()
 		defer s.remote.RUnlock()
-		item, err := s.remoteItem(j.ctx, accountID, driveID, db.Engine)
+		obj, err := p.GetObject(j.ctx, scopeID, remoteID, db.Engine)
 		if err != nil {
 			return err
 		}
-		format, version = item.Props["format"], item.Props["version"]
+		format, version = obj.Props["format"], obj.Props["version"]
 		j.stage("Baixando e verificando backup")
-		if err = s.drive.download(j.ctx, accountID, item, file, j.progress); err != nil {
+		if err = p.Download(j.ctx, scopeID, obj, file, j.progress); err != nil {
 			return err
 		}
 	} else {
@@ -539,7 +691,7 @@ func (s *Service) restore(j *job, owner string, db databases.Instance, accountID
 	if _, err = file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err = dest.Restore(file, format, version, driveID != "", database, j.stage); err != nil {
+	if err = dest.Restore(file, format, version, remoteID != "", database, j.stage); err != nil {
 		if errors.Is(err, databases.ErrSnapshotCleanup) {
 			return jobWarning(err.Error())
 		}
@@ -614,14 +766,25 @@ func copyLocal(ctx context.Context, path string, out io.Writer, progress func(in
 }
 
 func (s *Service) StartDownload(owner, id, driveID, destination string) (Job, error) {
+	return s.StartDownloadFrom(owner, id, ProviderGoogleDrive, driveID, destination)
+}
+
+func (s *Service) StartDownloadFrom(owner, id, provider, remoteID, destination string) (Job, error) {
 	if !filepath.IsAbs(destination) {
 		return Job{}, errors.New("selecione o destino do download")
+	}
+	if remoteID == "" {
+		return Job{}, errors.New("selecione o snapshot para download")
 	}
 	db, err := s.databases.SnapshotDatabase(owner, id)
 	if err != nil {
 		return Job{}, err
 	}
-	accountID, err := s.connected()
+	p, err := s.storage(provider)
+	if err != nil {
+		return Job{}, err
+	}
+	scopeID, err := p.Ready()
 	if err != nil {
 		return Job{}, err
 	}
@@ -630,11 +793,11 @@ func (s *Service) StartDownload(owner, id, driveID, destination string) (Job, er
 		defer s.accountGate.RUnlock()
 		s.remote.RLock()
 		defer s.remote.RUnlock()
-		item, err := s.remoteItem(j.ctx, accountID, driveID, db.Engine)
+		obj, err := p.GetObject(j.ctx, scopeID, remoteID, db.Engine)
 		if err != nil {
 			return err
 		}
-		if !strings.HasSuffix(strings.ToLower(destination), "."+item.Props["format"]) {
+		if !strings.HasSuffix(strings.ToLower(destination), "."+obj.Props["format"]) {
 			return errors.New("o nome de destino deve preservar a extensão do snapshot")
 		}
 		file, err := os.CreateTemp(filepath.Dir(destination), ".cloudforge-snapshot-*.part")
@@ -644,7 +807,7 @@ func (s *Service) StartDownload(owner, id, driveID, destination string) (Job, er
 		defer os.Remove(file.Name())
 		defer file.Close()
 		j.stage("Baixando snapshot")
-		if err = s.drive.download(j.ctx, accountID, item, file, j.progress); err != nil {
+		if err = p.Download(j.ctx, scopeID, obj, file, j.progress); err != nil {
 			return err
 		}
 		if err = file.Sync(); err != nil {
@@ -657,6 +820,50 @@ func (s *Service) StartDownload(owner, id, driveID, destination string) (Job, er
 			return errors.New("não foi possível salvar o snapshot no destino")
 		}
 		j.stage("Snapshot baixado com sucesso")
+		return nil
+	})
+}
+
+func (s *Service) StartDelete(owner, id, provider, remoteID string, confirm bool) (Job, error) {
+	if !confirm {
+		return Job{}, errors.New("confirme a exclusão do snapshot")
+	}
+	if remoteID == "" {
+		return Job{}, errors.New("selecione o snapshot para exclusão")
+	}
+	db, err := s.databases.SnapshotDatabase(owner, id)
+	if err != nil {
+		return Job{}, err
+	}
+	p, err := s.storage(provider)
+	if err != nil {
+		return Job{}, err
+	}
+	scopeID, err := p.Ready()
+	if err != nil {
+		return Job{}, err
+	}
+	return s.start(owner, id, "Excluindo snapshot", nil, func(j *job) error {
+		s.accountGate.RLock()
+		defer s.accountGate.RUnlock()
+		s.remote.Lock()
+		defer s.remote.Unlock()
+		obj, err := p.GetObject(j.ctx, scopeID, remoteID, db.Engine)
+		if err != nil {
+			return err
+		}
+		if obj.Props["installation"] != s.installation || obj.Props["database"] != db.ID {
+			return errors.New("o snapshot não pertence a este banco de dados")
+		}
+		folder, err := p.EnsureFolder(j.ctx, scopeID, db, false)
+		if err != nil {
+			return err
+		}
+		if err := p.Delete(j.ctx, scopeID, folder, obj.ID); err != nil {
+			return err
+		}
+		_, _ = s.store.DB.ExecContext(j.ctx, "DELETE FROM snapshot_history WHERE provider=? AND account_id=? AND drive_id=?", p.ID(), scopeID, obj.ID)
+		j.stage("Snapshot excluído com sucesso")
 		return nil
 	})
 }

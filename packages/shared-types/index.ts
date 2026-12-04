@@ -269,3 +269,18 @@ export type GoogleDriveState = {
   account?: { id: string; email: string };
   error?: string;
 };
+
+export type BackupProvider = "google_drive" | "cloudflare_r2";
+
+export type CloudflareR2State = {
+  configured: boolean;
+  verified: boolean;
+  hasCredentials: boolean;
+  accountId?: string;
+  bucket?: string;
+  endpoint?: string;
+  region?: string;
+  prefix?: string;
+  lastTestedAt?: string;
+  error?: string;
+};

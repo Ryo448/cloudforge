@@ -1,6 +1,12 @@
 # Snapshots dos bancos de dados
 
-Abra **Bancos de dados → Seu banco → Snapshots** no Cloudforge desktop. Um snapshot manual pode ser criado sempre que o banco estiver online e o Google Drive estiver conectado, inclusive quando os agendamentos estiverem desativados. Para agendar, abra **Configurações** e selecione a frequência, os dias, os horários locais e o número de versões a manter.
+Abra **Bancos de dados → Seu banco → Snapshots** no Cloudforge desktop. Um snapshot manual pode ser criado sempre que o banco estiver online e o provedor selecionado (Google Drive ou Cloudflare R2) estiver conectado/validado, inclusive quando os agendamentos estiverem desativados. Para agendar, abra **Configurações** e selecione a frequência, os dias, os horários locais e o número de versões a manter.
+
+## Configurar o Cloudflare R2 (opcional)
+
+Em **Configurações → Cloudflare R2**, informe o **Account ID**, **Nome do bucket**, **Endpoint do Cloudflare R2**, **Access Key ID**, **Secret Access Key**, **Região** (`auto`) e, opcionalmente, um prefixo. Clique em **Testar conexão** para verificar leitura, gravação e exclusão no bucket ou em **Testar e salvar** para persistir as credenciais no cofre do sistema operacional.
+
+Em **Bancos de dados → Seu banco → Geral** (ou no modal **Snapshots → Configurações**), selecione por banco o provedor desejado (**Google Drive** padrão ou **Cloudflare R2**). A alteração vale apenas para novos snapshots; backups anteriores permanecem acessíveis no provedor de origem.
 
 ## Configurar o Google Drive
 
@@ -15,7 +21,7 @@ Ao abrir **Snapshots** sem uma conta cadastrada, use **Abrir configurações do 
 
 A pasta **cloudforge - modelo do computador** é criada no primeiro upload. Cada banco recebe uma subpasta **SGBD - ID do cadastro**. O modelo visível é apurado pelo sistema operacional e o identificador persistente da instalação distingue computadores do mesmo modelo.
 
-Os arquivos usam a cota do Google Drive da conta. Os dumps são enviados por HTTPS e ficam no formato nativo. A implementação não aplica criptografia no cliente antes do envio.
+Os arquivos usam a cota do Google Drive da conta ou o bucket configurado no Cloudflare R2, com exatamente o mesmo formato, nomenclatura e estrutura de pastas (`cloudforge - modelo do computador/SGBD - ID do cadastro/snapshot_AAAA-MM-DD_HH-MM.<extensao>`). Os dumps são enviados por HTTPS e ficam no formato nativo. A implementação não aplica criptografia no cliente antes do envio.
 
 ## Agendamento e retenção
 

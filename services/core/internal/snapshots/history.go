@@ -14,6 +14,8 @@ import (
 
 type Snapshot struct {
 	ID               string    `json:"id"`
+	Provider         string    `json:"provider"`
+	RemoteID         string    `json:"remoteId"`
 	DriveID          string    `json:"driveId"`
 	DatabaseID       string    `json:"databaseId"`
 	Engine           string    `json:"engine"`
@@ -126,7 +128,7 @@ func fileSnapshot(item, folder driveFile, machine string) (Snapshot, bool) {
 		!strings.HasSuffix(item.Name, "."+p["format"]) || !item.verified() {
 		return Snapshot{}, false
 	}
-	return Snapshot{ID: p["snapshot"], DriveID: item.ID, DatabaseID: p["database"], Engine: engine, Created: item.Created,
+	return Snapshot{ID: p["snapshot"], Provider: ProviderGoogleDrive, RemoteID: item.ID, DriveID: item.ID, DatabaseID: p["database"], Engine: engine, Created: item.Created,
 		Mode: p["mode"], Size: item.Size, Name: item.Name, Format: p["format"], Version: p["version"], Folder: folder.ID,
 		Installation: p["installation"], Machine: machine, Checksum: p["sha256"], PostgresDatabase: p["postgresDatabase"]}, true
 }
@@ -150,63 +152,89 @@ func (s *Service) listFolder(ctx context.Context, accountID string, folder drive
 	return items, nil
 }
 
-func (s *Service) reconcile(ctx context.Context, accountID string, folder driveFile, items []driveFile) ([]Snapshot, error) {
-	list := make([]Snapshot, 0, len(items))
+func (s *Service) reconcileSnapshots(ctx context.Context, provider, accountID, folderID string, list []Snapshot) ([]Snapshot, error) {
 	tx, err := s.store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM snapshot_history WHERE account_id=? AND origin_folder=?", accountID, folder.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM snapshot_history WHERE provider=? AND account_id=? AND origin_folder=?", provider, accountID, folderID); err != nil {
 		return nil, err
 	}
+	for _, row := range list {
+		payload, _ := json.Marshal(row)
+		remoteID := row.RemoteID
+		if remoteID == "" {
+			remoteID = row.DriveID
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO snapshot_history(provider,account_id,origin_folder,drive_id,metadata) VALUES(?,?,?,?,?)", provider, accountID, folderID, remoteID, string(payload)); err != nil {
+			return nil, err
+		}
+	}
+	return list, tx.Commit()
+}
+
+func (s *Service) reconcile(ctx context.Context, accountID string, folder driveFile, items []driveFile) ([]Snapshot, error) {
+	list := make([]Snapshot, 0, len(items))
 	for _, item := range items {
 		row, valid := fileSnapshot(item, folder, "")
 		if !valid {
 			continue
 		}
-		payload, _ := json.Marshal(row)
-		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO snapshot_history VALUES(?,?,?,?)", accountID, folder.ID, item.ID, payload); err != nil {
-			return nil, err
-		}
 		list = append(list, row)
 	}
-	return list, tx.Commit()
+	return s.reconcileSnapshots(ctx, ProviderGoogleDrive, accountID, folder.ID, list)
 }
 
-func (s *Service) retain(ctx context.Context, accountID string, folder driveFile, limit int, verified ...driveFile) error {
-	items, err := s.listFolder(ctx, accountID, folder)
+func (s *Service) retainProvider(ctx context.Context, p storageProvider, scopeID string, folder remoteFolder, limit int, verified ...remoteObject) error {
+	items, err := p.ListFolder(ctx, scopeID, folder)
 	if err != nil {
 		return err
 	}
 	for _, item := range verified {
-		if !slices.ContainsFunc(items, func(f driveFile) bool { return f.ID == item.ID }) {
+		if !slices.ContainsFunc(items, func(f remoteObject) bool { return f.ID == item.ID }) {
 			items = append(items, item)
 		}
 	}
-	sortDriveFiles(items)
+	slices.SortFunc(items, func(a, b remoteObject) int {
+		if cmp := b.Created.Compare(a.Created); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
 	limit = min(max(1, limit), 50)
 	if len(items) > limit {
 		for _, old := range items[limit:] {
-			// Recheck parent and provenance after listing, before permanently deleting.
-			item, exists, err := s.drive.get(ctx, accountID, old.ID)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				continue
-			}
-			if _, valid := fileSnapshot(item, folder, ""); !valid {
-				continue
-			}
-			if err = s.drive.delete(ctx, accountID, item.ID); err != nil {
+			if err = p.Delete(ctx, scopeID, folder, old.ID); err != nil {
 				return err
 			}
 		}
 		items = items[:limit]
 	}
-	_, err = s.reconcile(ctx, accountID, folder, items)
+	list := make([]Snapshot, 0, len(items))
+	for _, item := range items {
+		list = append(list, objectToSnapshot(item, folder.ID, ""))
+	}
+	_, err = s.reconcileSnapshots(ctx, p.ID(), scopeID, folder.ID, list)
 	return err
+}
+
+func (s *Service) retain(ctx context.Context, accountID string, folder driveFile, limit int, verified ...driveFile) error {
+	rf := remoteFolder{
+		ID:           folder.ID,
+		Name:         folder.Name,
+		Installation: folder.Props["installation"],
+		DatabaseID:   folder.Props["database"],
+		Engine:       folder.Props["engine"],
+	}
+	if len(folder.Parents) == 1 {
+		rf.ParentID = folder.Parents[0]
+	}
+	objs := make([]remoteObject, 0, len(verified))
+	for _, item := range verified {
+		objs = append(objs, driveObjectToRemote(item, folder.ID))
+	}
+	return s.retainProvider(ctx, driveProvider{s}, accountID, rf, limit, objs...)
 }
 
 func (s *Service) remoteItem(ctx context.Context, accountID, id, engine string) (driveFile, error) {
@@ -242,47 +270,45 @@ func (s *Service) Recoverable(ctx context.Context, owner, id string) ([]Snapshot
 	}
 	s.accountGate.RLock()
 	defer s.accountGate.RUnlock()
-	accountID, err := s.connected()
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	folders, err := s.drive.list(ctx, accountID, "mimeType = "+qvalue(folderMIME)+" and "+property("cfKind", "database")+" and "+property("engine", db.Engine))
-	if err != nil {
-		return nil, err
-	}
-	machines, err := s.drive.list(ctx, accountID, "mimeType = "+qvalue(folderMIME)+" and "+property("cfKind", "machine"))
-	if err != nil {
-		return nil, err
-	}
-	roots := make(map[string]driveFile, len(machines))
-	for _, root := range machines {
-		if taggedFolder(root, "machine") {
-			roots[root.ID] = root
-		}
-	}
+
 	result := []Snapshot{}
-	for _, folder := range folders {
-		if len(folder.Parents) != 1 || !taggedFolder(folder, "database") || folder.Props["engine"] != db.Engine {
+	readyCount := 0
+	var firstErr error
+	for _, p := range s.providers() {
+		scopeID, readyErr := p.Ready()
+		if readyErr != nil {
 			continue
 		}
-		root, ok := roots[folder.Parents[0]]
-		if !ok || root.Props["installation"] != folder.Props["installation"] ||
-			(folder.Props["installation"] == s.installation && folder.Props["database"] == id) {
+		readyCount++
+		items, err := p.ListRecoverable(ctx, scopeID, s.installation, id, db.Engine)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
-		items, err := s.listFolder(ctx, accountID, folder)
+		result = append(result, items...)
+	}
+	if readyCount == 0 {
+		activeProvider, _ := s.databaseProvider(id)
+		p, err := s.storage(activeProvider)
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range items {
-			if row, valid := fileSnapshot(item, folder, root.Name); valid {
-				result = append(result, row)
-			}
-		}
+		_, err = p.Ready()
+		return nil, err
 	}
-	slices.SortFunc(result, func(a, b Snapshot) int { return b.Created.Compare(a.Created) })
+	if len(result) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	slices.SortFunc(result, func(a, b Snapshot) int {
+		if cmp := b.Created.Compare(a.Created); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(b.RemoteID, a.RemoteID)
+	})
 	return result, nil
 }
 

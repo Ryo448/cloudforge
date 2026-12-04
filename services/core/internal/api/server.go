@@ -200,6 +200,7 @@ func (s *Server) Local(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "api/snapshots/drive" || strings.HasPrefix(path, "api/snapshots/drive/") ||
+		path == "api/snapshots/r2" || strings.HasPrefix(path, "api/snapshots/r2/") ||
 		(strings.HasPrefix(path, "api/databases/") && (strings.HasSuffix(path, "/snapshots") || strings.Contains(path, "/snapshots/"))) {
 		admin, err := s.Store.Admin()
 		if err != nil {
@@ -234,7 +235,7 @@ func (s *Server) Local(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "api/health" && r.Method == "GET" {
-		write(w, 200, map[string]any{"ok": true, "service": "cloudforge", "version": AppVersion, "apiVersion": 10, "binarySHA256": s.BinarySHA256, "pid": os.Getpid(), "lifecycle": s.Shutdown != nil})
+		write(w, 200, map[string]any{"ok": true, "service": "cloudforge", "version": AppVersion, "apiVersion": 11, "binarySHA256": s.BinarySHA256, "pid": os.Getpid(), "lifecycle": s.Shutdown != nil})
 		return
 	}
 	if path == "api/shutdown" && r.Method == "POST" && s.Shutdown != nil {

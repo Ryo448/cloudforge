@@ -27,6 +27,7 @@
   "não foi possível preparar o conector: {0}",
   "não foi possível restaurar o banco {0}: {1}",
   "o Google Drive respondeu com HTTP {0}",
+  "o Cloudflare R2 respondeu com HTTP {0}",
   "o painel ainda não respondeu pelo domínio (HTTP {0})",
   "o projeto foi parado, mas os logs não puderam ser removidos: {0}",
   "processo terminou com código {0}",

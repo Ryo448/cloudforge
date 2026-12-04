@@ -52,8 +52,8 @@ contextBridge.exposeInMainWorld("cloudforge", {
   pickSnapshot: (id, engine) => ipcRenderer.invoke("snapshot:pick", id, engine),
   importSnapshot: (id, token, postgresDatabase) =>
     ipcRenderer.invoke("snapshot:import", id, token, postgresDatabase),
-  downloadSnapshot: (id, driveId, name) =>
-    ipcRenderer.invoke("snapshot:download", id, driveId, name),
+  downloadSnapshot: (id, remoteId, name, provider) =>
+    ipcRenderer.invoke("snapshot:download", id, remoteId, name, provider),
   copy: (text) => ipcRenderer.invoke("clipboard:copy", text),
   watchProject: (id) => ipcRenderer.invoke("core:watch", id),
   onState: (callback) => {

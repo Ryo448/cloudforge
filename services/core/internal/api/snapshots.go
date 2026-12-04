@@ -53,6 +53,47 @@ func (s *Server) snapshotRoutes(w http.ResponseWriter, r *http.Request, owner st
 		}
 		return
 	}
+	if len(parts) == 3 && parts[1] == "snapshots" && parts[2] == "r2" {
+		switch r.Method {
+		case http.MethodGet:
+			write(w, http.StatusOK, v.R2Status())
+		case http.MethodPut:
+			var input snapshots.R2ConfigInput
+			if err := decode(w, r, &input); err != nil {
+				databaseError(w, err)
+				return
+			}
+			state, err := v.ConfigureR2(r.Context(), input)
+			if err != nil {
+				databaseError(w, err)
+				return
+			}
+			write(w, http.StatusOK, state)
+		case http.MethodDelete:
+			if err := v.RemoveR2(r.Context()); err != nil {
+				databaseError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		return
+	}
+	if len(parts) == 4 && parts[1] == "snapshots" && parts[2] == "r2" && parts[3] == "test" && r.Method == http.MethodPost {
+		var input snapshots.R2ConfigInput
+		if err := decode(w, r, &input); err != nil {
+			databaseError(w, err)
+			return
+		}
+		state, err := v.TestR2(r.Context(), input)
+		if err != nil {
+			databaseError(w, err)
+			return
+		}
+		write(w, http.StatusOK, state)
+		return
+	}
 	if len(parts) < 4 || len(parts) > 5 || parts[1] != "databases" || parts[3] != "snapshots" {
 		http.NotFound(w, r)
 		return
@@ -75,10 +116,19 @@ func (s *Server) snapshotRoutes(w http.ResponseWriter, r *http.Request, owner st
 	case r.Method == "PUT" && action == "schedule":
 		var in struct {
 			Schedule snapshots.Schedule `json:"schedule"`
+			Provider string             `json:"provider"`
 			Confirm  bool               `json:"confirm"`
 		}
 		if err = decode(w, r, &in); err == nil {
-			err = v.SaveSchedule(owner, id, in.Schedule, in.Confirm)
+			err = v.SaveScheduleWithProvider(owner, id, in.Schedule, in.Provider, in.Confirm)
+		}
+		status = http.StatusNoContent
+	case r.Method == "PUT" && action == "provider":
+		var in struct {
+			Provider string `json:"provider"`
+		}
+		if err = decode(w, r, &in); err == nil {
+			err = v.SetProvider(owner, id, in.Provider)
 		}
 		status = http.StatusNoContent
 	case r.Method == "PUT" && action == "automatic":
@@ -98,12 +148,18 @@ func (s *Server) snapshotRoutes(w http.ResponseWriter, r *http.Request, owner st
 		status = http.StatusAccepted
 	case r.Method == "POST" && action == "restore":
 		var in struct {
+			Provider         string `json:"provider"`
+			RemoteID         string `json:"remoteId"`
 			DriveID          string `json:"driveId"`
 			PostgresDatabase string `json:"postgresDatabase"`
 			Confirm          bool   `json:"confirm"`
 		}
 		if err = decode(w, r, &in); err == nil {
-			value, err = v.StartRestore(owner, id, in.DriveID, "", in.PostgresDatabase, in.Confirm)
+			remoteID := in.RemoteID
+			if remoteID == "" {
+				remoteID = in.DriveID
+			}
+			value, err = v.StartRestoreFrom(owner, id, in.Provider, remoteID, "", in.PostgresDatabase, in.Confirm)
 		}
 		status = http.StatusAccepted
 	case r.Method == "POST" && action == "import":
@@ -118,11 +174,32 @@ func (s *Server) snapshotRoutes(w http.ResponseWriter, r *http.Request, owner st
 		status = http.StatusAccepted
 	case r.Method == "POST" && action == "download":
 		var in struct {
-			DriveID string `json:"driveId"`
-			Path    string `json:"path"`
+			Provider string `json:"provider"`
+			RemoteID string `json:"remoteId"`
+			DriveID  string `json:"driveId"`
+			Path     string `json:"path"`
 		}
 		if err = decode(w, r, &in); err == nil {
-			value, err = v.StartDownload(owner, id, in.DriveID, in.Path)
+			remoteID := in.RemoteID
+			if remoteID == "" {
+				remoteID = in.DriveID
+			}
+			value, err = v.StartDownloadFrom(owner, id, in.Provider, remoteID, in.Path)
+		}
+		status = http.StatusAccepted
+	case r.Method == "POST" && action == "delete":
+		var in struct {
+			Provider string `json:"provider"`
+			RemoteID string `json:"remoteId"`
+			DriveID  string `json:"driveId"`
+			Confirm  bool   `json:"confirm"`
+		}
+		if err = decode(w, r, &in); err == nil {
+			remoteID := in.RemoteID
+			if remoteID == "" {
+				remoteID = in.DriveID
+			}
+			value, err = v.StartDelete(owner, id, in.Provider, remoteID, in.Confirm)
 		}
 		status = http.StatusAccepted
 	default:

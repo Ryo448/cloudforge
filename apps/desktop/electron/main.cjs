@@ -38,7 +38,7 @@ const profileDir = path.join(dataDir, "electron");
 require("node:fs").mkdirSync(profileDir, { recursive: true });
 app.setPath("userData", profileDir);
 const address = "http://127.0.0.1:28931";
-const coreAPIVersion = 10;
+const coreAPIVersion = 11;
 const appVersion = require("../package.json").version;
 const coreManager = createCoreManager({
   binary: path.join(
@@ -402,12 +402,20 @@ const routes = [
     "GET",
     /^\/api\/databases\/[a-f0-9]{32}\/snapshots(?:\/(?:status|recoverable))?$/,
   ],
-  ["POST", /^\/api\/databases\/[a-f0-9]{32}\/snapshots(?:\/restore)?$/],
+  [
+    "POST",
+    /^\/api\/databases\/[a-f0-9]{32}\/snapshots(?:\/(?:restore|delete))?$/,
+  ],
   ["PUT", /^\/api\/databases\/[a-f0-9]{32}\/snapshots\/schedule$/],
   ["PUT", /^\/api\/databases\/[a-f0-9]{32}\/snapshots\/automatic$/],
+  ["PUT", /^\/api\/databases\/[a-f0-9]{32}\/snapshots\/provider$/],
   ["POST", /^\/api\/snapshots\/drive\/(?:connect|disconnect)$/],
   ["GET", /^\/api\/snapshots\/drive$/],
   ["PUT", /^\/api\/snapshots\/drive$/],
+  ["GET", /^\/api\/snapshots\/r2$/],
+  ["PUT", /^\/api\/snapshots\/r2$/],
+  ["DELETE", /^\/api\/snapshots\/r2$/],
+  ["POST", /^\/api\/snapshots\/r2\/test$/],
   ["GET", /^\/api\/databases(?:\/[a-f0-9]{32}(?:\?period=(?:10m|1h|24h))?)?$/],
   ["GET", /^\/api\/databases\/[a-f0-9]{32}\/certificates\/(?:pem|crt|key)$/],
   ["POST", /^\/api\/databases(?:\/[a-f0-9]{32}\/(?:credentials|password))?$/],
@@ -608,28 +616,46 @@ ipcMain.handle(
     return result;
   },
 );
-ipcMain.handle("snapshot:download", async (event, id, driveId, name) => {
-  checkSender(event);
-  if (
-    !snapshotDatabaseID.test(id) ||
-    typeof driveId !== "string" ||
-    !/^[A-Za-z0-9_-]{1,150}$/.test(driveId) ||
-    typeof name !== "string" ||
-    !/^snapshot_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\.(?:zip|dump|sql\.gz|archive\.gz|rdb)$/.test(
-      name,
+ipcMain.handle(
+  "snapshot:download",
+  async (event, id, remoteId, name, provider = "google_drive") => {
+    checkSender(event);
+    const validProvider =
+      provider === "google_drive" || provider === "cloudflare_r2";
+    const validRemoteId =
+      typeof remoteId === "string" &&
+      (provider === "google_drive"
+        ? /^[A-Za-z0-9_-]{1,150}$/.test(remoteId)
+        : remoteId.length >= 1 &&
+          remoteId.length <= 1024 &&
+          !remoteId.startsWith("/") &&
+          !remoteId.includes("..") &&
+          !remoteId.includes("\\") &&
+          !remoteId.includes("//") &&
+          !/[\x00-\x1f\x7f]/.test(remoteId));
+    if (
+      !snapshotDatabaseID.test(id) ||
+      !validProvider ||
+      !validRemoteId ||
+      typeof name !== "string" ||
+      !/^snapshot_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\.(?:zip|dump|sql\.gz|archive\.gz|rdb)$/.test(
+        name,
+      )
     )
-  )
-    throw new Error("Snapshot inválido");
-  const selected = await dialog.showSaveDialog(window, {
-    title: dialogs[currentLocale].downloadSnapshot,
-    defaultPath: path.join(app.getPath("downloads"), name),
-  });
-  if (selected.canceled || !selected.filePath) return null;
-  return request("POST", "/api/databases/" + id + "/snapshots/download", {
-    driveId,
-    path: selected.filePath,
-  });
-});
+      throw new Error("Snapshot inválido");
+    const selected = await dialog.showSaveDialog(window, {
+      title: dialogs[currentLocale].downloadSnapshot,
+      defaultPath: path.join(app.getPath("downloads"), name),
+    });
+    if (selected.canceled || !selected.filePath) return null;
+    return request("POST", "/api/databases/" + id + "/snapshots/download", {
+      provider,
+      remoteId,
+      driveId: remoteId,
+      path: selected.filePath,
+    });
+  },
+);
 ipcMain.handle("core:media", async (event, id, filePath) => {
   checkSender(event);
   if (

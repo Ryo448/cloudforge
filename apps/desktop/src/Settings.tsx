@@ -8,20 +8,25 @@ import {
   Unplug,
   UserRoundPen,
 } from "lucide-react";
-import type { Session, Snapshot } from "../../../packages/shared-types";
+import type {
+  BackupProvider,
+  Session,
+  Snapshot,
+} from "../../../packages/shared-types";
 import { bytes, ErrorMessage, Modal, Spinner } from "../../../packages/ui";
 import { api, message } from "./api";
 import { GoogleDriveSettings } from "./GoogleDriveSettings";
+import { CloudflareR2Settings } from "./CloudflareR2Settings";
 import { AccessTCPSettings } from "./AccessTCPSettings";
 
 export function SettingsPage({
   state,
   onChanged,
-  focusGoogleDrive,
+  focusBackupProvider,
 }: {
   state: Snapshot;
   onChanged: () => void;
-  focusGoogleDrive: boolean;
+  focusBackupProvider: BackupProvider | null;
 }) {
   const [sessions, setSessions] = useState<Session[]>([]),
     [error, setError] = useState(""),
@@ -138,7 +143,12 @@ export function SettingsPage({
         </div>
       </section>
       <AccessTCPSettings />
-      <GoogleDriveSettings focusOnMount={focusGoogleDrive} />
+      <GoogleDriveSettings
+        focusOnMount={focusBackupProvider === "google_drive"}
+      />
+      <CloudflareR2Settings
+        focusOnMount={focusBackupProvider === "cloudflare_r2"}
+      />
       <section className="settings-section">
         <h2>{t("Conta administrativa")}</h2>
         <p className="muted">
