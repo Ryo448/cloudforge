@@ -484,6 +484,15 @@
   padding: 10px 12px;
 }
 
+.snapshots-provider-option input[type="radio"] {
+  background: transparent;
+  border: 0;
+  flex: 0 0 16px;
+  height: 16px;
+  padding: 0;
+  width: 16px;
+}
+
 .snapshots-provider-option.is-selected {
   background: var(--raised);
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
