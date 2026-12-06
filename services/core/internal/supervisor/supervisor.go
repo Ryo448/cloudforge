@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,8 +38,15 @@ type job struct {
 	tree     *processes.Tree
 	terminal *terminalSession
 	active   bool
+	online   atomic.Bool
 	blocked  string
 	removing bool
+}
+
+// setActualState must be called with j.mu held.
+func (j *job) setActualState(state string) {
+	j.state.ActualState = state
+	j.online.Store(state == "online")
 }
 type Supervisor struct {
 	ops    sync.WaitGroup
@@ -83,7 +91,7 @@ func (s *Supervisor) Restore() error {
 						}
 					}
 					j.mu.Lock()
-					j.state.ActualState = "error"
+					j.setActualState("error")
 					j.state.LastError = "Processo da execução anterior ainda existe. Encerre-o antes de iniciar para evitar duplicação."
 					j.blocked = j.state.LastError
 					j.mu.Unlock()
@@ -154,11 +162,11 @@ func (s *Supervisor) Action(id, action string) (string, error) {
 	j.mu.Lock()
 	j.p.DesiredState = desired
 	if action == "restart" {
-		j.state.ActualState = "restarting"
+		j.setActualState("restarting")
 	} else if action == "stop" {
-		j.state.ActualState = "stopping"
+		j.setActualState("stopping")
 	} else if !j.active {
-		j.state.ActualState = "starting"
+		j.setActualState("starting")
 	}
 	j.mu.Unlock()
 	s.ops.Add(1)
@@ -188,19 +196,25 @@ func (s *Supervisor) SetPort(id string, port int) error {
 	}
 	defer j.op.Unlock()
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.removing {
+		j.mu.Unlock()
 		return errors.New("projeto em exclusão ou já excluído")
 	}
 	p := j.p
+	oldPort := p.Port
+	j.mu.Unlock()
 	p.Port, p.UpdatedAt = port, time.Now().UTC()
 	if err := s.store.SaveProjectPort(p); err != nil {
 		return err
 	}
+	j.mu.Lock()
 	j.p = p
 	if port == 0 {
 		j.state.Health = "not-configured"
+	} else if port != oldPort && j.state.ActualState == "online" {
+		j.state.Health = "running"
 	}
+	j.mu.Unlock()
 	return nil
 }
 
@@ -214,11 +228,12 @@ func (s *Supervisor) SetStartup(id string, command []string, entry string, args 
 	}
 	defer j.op.Unlock()
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.removing {
+		j.mu.Unlock()
 		return errors.New("projeto em exclusão ou já excluído")
 	}
 	p := j.p
+	j.mu.Unlock()
 	if p.Runtime == "node" {
 		p.StartCommand = command
 	} else {
@@ -231,7 +246,9 @@ func (s *Supervisor) SetStartup(id string, command []string, entry string, args 
 	if err := s.store.SaveProject(p); err != nil {
 		return err
 	}
+	j.mu.Lock()
 	j.p = p
+	j.mu.Unlock()
 	return nil
 }
 
@@ -289,7 +306,7 @@ func (s *Supervisor) launch(j *job) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	j.cancel = cancel
 	j.done = make(chan struct{})
-	j.state.ActualState = "starting"
+	j.setActualState("starting")
 	j.state.LastError = ""
 	j.state.Restarts = 0
 	j.mu.Unlock()
@@ -310,7 +327,7 @@ func (s *Supervisor) stop(j *job) {
 		<-done
 	}
 	j.mu.Lock()
-	j.state.ActualState = "offline"
+	j.setActualState("offline")
 	j.state.PID = 0
 	j.state.StartedAt = nil
 	j.state.CPU = nil
@@ -339,7 +356,7 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 		// Remove keeps sequence numbers increasing so UI-only clears stay valid.
 		if err := j.logs.Remove(); err != nil {
 			j.mu.Lock()
-			j.state.ActualState = "error"
+			j.setActualState("error")
 			j.state.LastError = "Não foi possível limpar os logs: " + err.Error()
 			j.state.Health = "offline"
 			state := j.state
@@ -349,7 +366,7 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 		}
 		j.mu.Lock()
 		p := j.p
-		j.state.ActualState = "starting"
+		j.setActualState("starting")
 		j.mu.Unlock()
 		var runError error
 		if p.Port > 0 {
@@ -460,7 +477,7 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 							j.state.Executable, _ = proc.Exe()
 						}
 						j.state.StartedAt = &now
-						j.state.ActualState = "online"
+						j.setActualState("online")
 						j.state.LastError = ""
 						j.state.Health = "running"
 						state := j.state
@@ -469,7 +486,7 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 							tree.Close()
 							_ = cmd.Wait()
 							j.mu.Lock()
-							j.state.ActualState = "error"
+							j.setActualState("error")
 							j.state.PID = 0
 							j.state.StartedAt = nil
 							j.state.LastError = "Não foi possível persistir a execução: " + e.Error()
@@ -522,10 +539,11 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 			j.recordUsage()
 		}
 		j.state.Health = "offline"
-		j.state.ActualState = "offline"
 		if runError != nil {
-			j.state.ActualState = "error"
+			j.setActualState("error")
 			j.state.LastError = runError.Error()
+		} else {
+			j.setActualState("offline")
 		}
 		desired := j.p.DesiredState
 		policy := j.p.RestartPolicy
@@ -540,7 +558,7 @@ func (s *Supervisor) loop(ctx context.Context, j *job) {
 		delay := time.Second * time.Duration(1<<min(attempt, 6))
 		j.mu.Lock()
 		j.state.Restarts = attempt
-		j.state.ActualState = "restarting"
+		j.setActualState("restarting")
 		j.mu.Unlock()
 		j.logs.Add("system", fmt.Sprintf("Nova tentativa em %s (tentativa %d).", delay, attempt))
 		select {
@@ -609,9 +627,7 @@ func (s *Supervisor) Online(id string) bool {
 	if e != nil {
 		return false
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.state.ActualState == "online"
+	return j.online.Load()
 }
 func (s *Supervisor) Shutdown() {
 	s.cancel()
@@ -638,6 +654,9 @@ func (s *Supervisor) Shutdown() {
 	}
 	wg.Wait()
 	s.ops.Wait()
+	for _, j := range jobs {
+		j.logs.Close()
+	}
 }
 func (s *Supervisor) observeOperation(j *job, op, id, action string) {
 	ctx, cancel := context.WithTimeout(s.ctx, 16*time.Minute)
@@ -647,8 +666,9 @@ func (s *Supervisor) observeOperation(j *job, op, id, action string) {
 	payload := map[string]string{"projectId": id, "action": action}
 	finish := func(status, message string) {
 		j.mu.Lock()
-		defer j.mu.Unlock()
-		if !j.removing {
+		removing := j.removing
+		j.mu.Unlock()
+		if !removing {
 			_ = s.store.Operation(op, "process", status, payload, message)
 		}
 	}
@@ -698,37 +718,77 @@ func (s *Supervisor) monitor() {
 	cache := map[int32]*process.Process{}
 	ticker := time.NewTicker(usageInterval)
 	defer ticker.Stop()
+	tick := 0
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		tick++
 		s.mu.RLock()
-		jobs := []*job{}
+		jobs := make([]*job, 0, len(s.jobs))
 		for _, j := range s.jobs {
 			jobs = append(jobs, j)
 		}
 		s.mu.RUnlock()
+
+		procs, procErr := process.Processes()
+		var byPID map[int32]*process.Process
+		var childrenByPPID map[int32][]*process.Process
+		if procErr == nil {
+			byPID = make(map[int32]*process.Process, len(procs))
+			childrenByPPID = make(map[int32][]*process.Process, len(procs))
+			for _, proc := range procs {
+				byPID[proc.Pid] = proc
+				if ppid, err := proc.Ppid(); err == nil {
+					childrenByPPID[ppid] = append(childrenByPPID[ppid], proc)
+				}
+			}
+			for cachedPID := range cache {
+				if _, alive := byPID[cachedPID]; !alive {
+					delete(cache, cachedPID)
+				}
+			}
+		}
+
 		for _, j := range jobs {
 			j.mu.Lock()
 			pid := j.state.PID
 			startedAt := j.state.StartedAt
+			port := j.p.Port
+			actualState := j.state.ActualState
+			prevHealth := j.state.Health
 			j.mu.Unlock()
-			if pid == 0 {
+			if pid == 0 || actualState != "online" {
 				continue
 			}
-			proc, e := process.NewProcess(int32(pid))
-			if e != nil {
+
+			var proc *process.Process
+			if procErr == nil {
+				proc = byPID[int32(pid)]
+			} else {
+				proc, _ = process.NewProcess(int32(pid))
+			}
+			if proc == nil {
 				continue
 			}
-			children, _ := proc.Children()
+
 			all := []*process.Process{proc}
-			for i := 0; i < len(children) && i < 1024; i++ {
-				all = append(all, children[i])
-				more, _ := children[i].Children()
-				children = append(children, more...)
+			if procErr == nil {
+				seen := map[int32]struct{}{proc.Pid: {}}
+				queue := childrenByPPID[proc.Pid]
+				for i := 0; i < len(queue) && len(all) <= 1024; i++ {
+					child := queue[i]
+					if _, dup := seen[child.Pid]; dup {
+						continue
+					}
+					seen[child.Pid] = struct{}{}
+					all = append(all, child)
+					queue = append(queue, childrenByPPID[child.Pid]...)
+				}
 			}
+
 			var cpu float64
 			var memory uint64
 			okCPU, okRAM := true, true
@@ -751,6 +811,18 @@ func (s *Supervisor) monitor() {
 					memory += m.RSS
 				}
 			}
+
+			var probedHealth string
+			if port > 0 && (prevHealth != "http-listening" || tick%5 == 0) {
+				conn, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+				if e == nil {
+					conn.Close()
+					probedHealth = "http-listening"
+				} else {
+					probedHealth = "port-unavailable"
+				}
+			}
+
 			j.mu.Lock()
 			if j.state.PID == pid && j.state.StartedAt == startedAt && j.state.ActualState == "online" {
 				j.state.CPU = nil
@@ -763,14 +835,8 @@ func (s *Supervisor) monitor() {
 				}
 				j.recordUsage()
 				j.state.Children = len(all) - 1
-				if j.p.Port > 0 {
-					conn, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", j.p.Port), 100*time.Millisecond)
-					if e == nil {
-						conn.Close()
-						j.state.Health = "http-listening"
-					} else {
-						j.state.Health = "port-unavailable"
-					}
+				if probedHealth != "" && j.p.Port == port {
+					j.state.Health = probedHealth
 				}
 			}
 			j.mu.Unlock()
