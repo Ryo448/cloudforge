@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,9 +47,16 @@ func (d *drive) request(ctx context.Context, id, method, address string, body []
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
+		var bodyReader io.Reader
+		if len(body) > 0 {
+			bodyReader = newPacedBodyReader(ctx, body, address)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, address, bodyReader)
 		if err != nil {
 			return nil, errDriveNetwork
+		}
+		if len(body) > 0 {
+			req.ContentLength = int64(len(body))
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		for key, value := range headers {
@@ -341,4 +350,137 @@ func (d *drive) download(ctx context.Context, accountID string, item driveFile, 
 		return errors.New("o arquivo baixado falhou na verificação de integridade")
 	}
 	return nil
+}
+
+const defaultSnapshotUploadMbps = 4
+
+var snapshotUploadPacer = &bandwidthLimiter{}
+
+type bandwidthLimiter struct {
+	mu         sync.Mutex
+	rate       float64
+	burst      float64
+	tokens     float64
+	lastUpdate time.Time
+}
+
+func (l *bandwidthLimiter) reset() {
+	l.mu.Lock()
+	l.rate = 0
+	l.burst = 0
+	l.tokens = 0
+	l.lastUpdate = time.Time{}
+	l.mu.Unlock()
+}
+
+func snapshotUploadBytesPerSec() int64 {
+	raw, ok := os.LookupEnv("CLOUDFORGE_SNAPSHOT_UPLOAD_MBPS")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return defaultSnapshotUploadMbps * 1024 * 1024
+	}
+	mbps, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return defaultSnapshotUploadMbps * 1024 * 1024
+	}
+	if mbps <= 0 {
+		return 0
+	}
+	rate := int64(mbps * 1024 * 1024)
+	if rate < 1 {
+		return 1
+	}
+	return rate
+}
+
+func isLoopbackTarget(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (l *bandwidthLimiter) take(ctx context.Context, requested int, bytesPerSec int64) (int, error) {
+	if bytesPerSec <= 0 || requested <= 0 {
+		return requested, nil
+	}
+	rate := float64(bytesPerSec)
+	burst := min(max(rate/64, 4*1024), 64*1024)
+	chunk := requested
+	if chunk > int(burst) {
+		chunk = int(burst)
+	}
+
+	l.mu.Lock()
+	now := time.Now()
+	if l.rate != rate {
+		l.rate = rate
+		l.burst = burst
+		l.tokens = burst
+		l.lastUpdate = now
+	} else if elapsed := now.Sub(l.lastUpdate).Seconds(); elapsed > 0 {
+		l.tokens = min(l.burst, l.tokens+elapsed*l.rate)
+		l.lastUpdate = now
+	}
+	l.tokens -= float64(chunk)
+	var wait time.Duration
+	if l.tokens < 0 {
+		wait = time.Duration((-l.tokens / l.rate) * float64(time.Second))
+	}
+	l.mu.Unlock()
+
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			l.mu.Lock()
+			if l.rate == rate {
+				l.tokens = min(l.burst, l.tokens+float64(chunk))
+			}
+			l.mu.Unlock()
+			return 0, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return chunk, nil
+}
+
+type pacedBodyReader struct {
+	ctx         context.Context
+	r           *bytes.Reader
+	limiter     *bandwidthLimiter
+	bytesPerSec int64
+}
+
+func (p *pacedBodyReader) Read(dst []byte) (int, error) {
+	if len(dst) == 0 || p.r.Len() == 0 {
+		return p.r.Read(dst)
+	}
+	allowed, err := p.limiter.take(p.ctx, min(len(dst), p.r.Len()), p.bytesPerSec)
+	if err != nil {
+		return 0, err
+	}
+	return p.r.Read(dst[:allowed])
+}
+
+func newPacedBodyReader(ctx context.Context, body []byte, targetURL string) io.Reader {
+	if len(body) == 0 || isLoopbackTarget(targetURL) {
+		return bytes.NewReader(body)
+	}
+	bytesPerSec := snapshotUploadBytesPerSec()
+	if bytesPerSec <= 0 {
+		return bytes.NewReader(body)
+	}
+	return &pacedBodyReader{
+		ctx:         ctx,
+		r:           bytes.NewReader(body),
+		limiter:     snapshotUploadPacer,
+		bytesPerSec: bytesPerSec,
+	}
 }

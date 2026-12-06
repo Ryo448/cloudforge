@@ -29,7 +29,7 @@ func dockerBytes(s string) (uint64, error) {
 	return 0, errors.New("unidade do Docker inválida")
 }
 
-func (d docker) metrics(ctx context.Context, r record) (Metric, error) {
+func (d docker) metrics(ctx context.Context, r record, measureStorage bool) (Metric, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	out, err := d.command(ctx, nil, "stats", "--no-stream", "--format", "{{json .}}", containerName(r))
@@ -64,11 +64,13 @@ func (d docker) metrics(ctx context.Context, r record) (Metric, error) {
 	if err != nil {
 		return Metric{}, err
 	}
-	out, err = d.run(ctx, r, "du", nil, "-sk", engines[r.Engine].Data)
-	if fields := strings.Fields(string(out)); err == nil && len(fields) > 0 {
-		if n, err := strconv.ParseUint(fields[0], 10, 64); err == nil {
-			n *= 1024
-			sample.Storage = &n
+	if measureStorage {
+		out, err = d.run(ctx, r, "du", nil, "-sk", engines[r.Engine].Data)
+		if fields := strings.Fields(string(out)); err == nil && len(fields) > 0 {
+			if n, err := strconv.ParseUint(fields[0], 10, 64); err == nil {
+				n *= 1024
+				sample.Storage = &n
+			}
 		}
 	}
 	return sample, nil

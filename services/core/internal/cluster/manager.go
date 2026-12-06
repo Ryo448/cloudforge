@@ -44,6 +44,16 @@ type storedStepUp struct {
 	expiresAt time.Time
 }
 
+type inventoryCacheEntry struct {
+	projectsJSON  string
+	databasesJSON string
+	usersJSON     string
+	tunnel        TunnelHealthReport
+	dockerReady   bool
+	dockerStatus  string
+	writtenAt     time.Time
+}
+
 type peerConn struct {
 	nodeID        string
 	fingerprint   string
@@ -227,6 +237,9 @@ type Manager struct {
 	stepUpGrants     map[string]storedStepUp
 	usedStepUpGrants map[string]time.Time
 
+	inventoryCacheMu sync.Mutex
+	inventoryCache   map[string]inventoryCacheEntry
+
 	rootCtx context.Context
 }
 
@@ -242,7 +255,7 @@ func New(db *sql.DB, installationID string, authenticator *auth.Auth, vault KeyV
 		AppVersion:                "development",
 		HeartbeatInterval:         15 * time.Second,
 		HeartbeatTimeout:          45 * time.Second,
-		InventoryInterval:         5 * time.Second,
+		InventoryInterval:         15 * time.Second,
 		ReconnectBaseDelay:        1 * time.Second,
 		ReconnectMaxDelay:         60 * time.Second,
 		InviteTTL:                 10 * time.Minute,
@@ -257,6 +270,7 @@ func New(db *sql.DB, installationID string, authenticator *auth.Auth, vault KeyV
 		inventoryWake:             make(chan struct{}, 1),
 		stepUpGrants:              map[string]storedStepUp{},
 		usedStepUpGrants:          map[string]time.Time{},
+		inventoryCache:            map[string]inventoryCacheEntry{},
 		rootCtx:                   context.Background(),
 	}
 }

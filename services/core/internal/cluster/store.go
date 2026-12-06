@@ -462,6 +462,7 @@ func (m *Manager) approveNodeTx(nodeID string, actor Actor) (NodeRecord, error) 
 	if err := tx.Commit(); err != nil {
 		return NodeRecord{}, err
 	}
+	m.clearInventoryCache(nodeID)
 	node.Status = NodeStatusApproved
 	node.AccessSlug = slug
 	node.ApprovedAt = now
@@ -509,7 +510,11 @@ func (m *Manager) rejectNodeTx(nodeID string, actor Actor) (NodeRecord, error) {
 	}); err != nil {
 		return NodeRecord{}, err
 	}
-	return node, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return node, err
+	}
+	m.clearInventoryCache(nodeID)
+	return node, nil
 }
 
 func (m *Manager) removeNodeTx(nodeID, reason string, actor Actor) (NodeRecord, error) {
@@ -563,7 +568,11 @@ func (m *Manager) removeNodeTx(nodeID, reason string, actor Actor) (NodeRecord, 
 	}); err != nil {
 		return NodeRecord{}, err
 	}
-	return node, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return NodeRecord{}, err
+	}
+	m.clearInventoryCache(nodeID)
+	return node, nil
 }
 
 const nodeSelectSQL = `SELECT id,display_name,access_slug,hostname,os,arch,public_key_pem,public_key_fingerprint,status,verification_code,invite_id,login_enabled,delegated_ops,requested_at,approved_at,last_seen_at,last_inventory_at,tunnel_healthy,tunnel_status,tunnel_configured,docker_ready,docker_status,remote_users_json FROM cluster_nodes`
@@ -624,8 +633,15 @@ func (m *Manager) listNodes(status string) ([]NodeRecord, error) {
 	return out, rows.Err()
 }
 
+func (m *Manager) clearInventoryCache(nodeID string) {
+	m.inventoryCacheMu.Lock()
+	delete(m.inventoryCache, nodeID)
+	m.inventoryCacheMu.Unlock()
+}
+
 func (m *Manager) saveNodeInventory(nodeID string, msg InventorySyncMsg) error {
-	now := time.Now().Unix()
+	nowTime := time.Now()
+	now := nowTime.Unix()
 	projRaw, err := json.Marshal(msg.Projects)
 	if err != nil {
 		return err
@@ -638,6 +654,24 @@ func (m *Manager) saveNodeInventory(nodeID string, msg InventorySyncMsg) error {
 	if err != nil {
 		return err
 	}
+	projectsJSON := string(projRaw)
+	databasesJSON := string(dbRaw)
+	usersJSON := string(usersRaw)
+
+	m.inventoryCacheMu.Lock()
+	cached, ok := m.inventoryCache[nodeID]
+	if ok && nowTime.Sub(cached.writtenAt) < 30*time.Second &&
+		cached.projectsJSON == projectsJSON &&
+		cached.databasesJSON == databasesJSON &&
+		cached.usersJSON == usersJSON &&
+		cached.tunnel == msg.Tunnel &&
+		cached.dockerReady == msg.DockerReady &&
+		cached.dockerStatus == msg.DockerStatus {
+		m.inventoryCacheMu.Unlock()
+		return nil
+	}
+	m.inventoryCacheMu.Unlock()
+
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err
@@ -647,7 +681,7 @@ func (m *Manager) saveNodeInventory(nodeID string, msg InventorySyncMsg) error {
 	if _, err := tx.Exec(
 		`INSERT INTO cluster_inventory(node_id,projects_json,databases_json,updated_at) VALUES(?,?,?,?)
 		 ON CONFLICT(node_id) DO UPDATE SET projects_json=excluded.projects_json,databases_json=excluded.databases_json,updated_at=excluded.updated_at`,
-		nodeID, string(projRaw), string(dbRaw), now,
+		nodeID, projectsJSON, databasesJSON, now,
 	); err != nil {
 		return err
 	}
@@ -664,7 +698,7 @@ func (m *Manager) saveNodeInventory(nodeID string, msg InventorySyncMsg) error {
 	}
 	if _, err := tx.Exec(
 		`UPDATE cluster_nodes SET hostname=?,os=?,arch=?,last_seen_at=?,last_inventory_at=?,tunnel_healthy=?,tunnel_status=?,tunnel_configured=?,docker_ready=?,docker_status=?,remote_users_json=? WHERE id=? AND status='approved'`,
-		msg.Hostname, msg.OS, msg.Arch, now, now, tunnelHealthy, msg.Tunnel.Status, tunnelCfg, dockerReady, msg.DockerStatus, string(usersRaw), nodeID,
+		msg.Hostname, msg.OS, msg.Arch, now, now, tunnelHealthy, msg.Tunnel.Status, tunnelCfg, dockerReady, msg.DockerStatus, usersJSON, nodeID,
 	); err != nil {
 		return err
 	}
@@ -680,7 +714,24 @@ func (m *Manager) saveNodeInventory(nodeID string, msg InventorySyncMsg) error {
 			nodeID, u.UserID, u.Username, now,
 		)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	m.inventoryCacheMu.Lock()
+	if m.inventoryCache == nil {
+		m.inventoryCache = map[string]inventoryCacheEntry{}
+	}
+	m.inventoryCache[nodeID] = inventoryCacheEntry{
+		projectsJSON:  projectsJSON,
+		databasesJSON: databasesJSON,
+		usersJSON:     usersJSON,
+		tunnel:        msg.Tunnel,
+		dockerReady:   msg.DockerReady,
+		dockerStatus:  msg.DockerStatus,
+		writtenAt:     nowTime,
+	}
+	m.inventoryCacheMu.Unlock()
+	return nil
 }
 
 func (m *Manager) loadNodeInventory(nodeID string) (NodeInventory, error) {

@@ -47,7 +47,7 @@ func (m *Manager) monitorDatabaseLAN(ctx context.Context) {
 				failed = false
 			}
 			lastPorts = ports
-			nextCheck = time.Now().Add(time.Minute)
+			nextCheck = time.Now().Add(5 * time.Minute)
 			var status string
 			probe, cancel := context.WithTimeout(ctx, 10*time.Second)
 			state, err := readPostgresFirewall(probe, id)

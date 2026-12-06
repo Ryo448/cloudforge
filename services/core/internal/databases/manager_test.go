@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"cloudforge/core/internal/persistence"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -547,7 +550,7 @@ exec mysql --protocol=TCP -h 127.0.0.1 -u cloudforge --ssl-mode=DISABLED --get-s
 			if err != nil || runtime.LocalPort != port || !runtime.Local {
 				t.Fatal("container indisponível", err)
 			}
-			if _, err = m.docker.metrics(ctx, r); err != nil {
+			if _, err = m.docker.metrics(ctx, r, true); err != nil {
 				t.Fatal(err)
 			}
 			operate("delete")
@@ -604,4 +607,251 @@ func persistenceProbe(engine string, write bool) (string, error) {
 		query = read
 	}
 	return "IFS= read -r password\n" + fmt.Sprintf(command, query), nil
+}
+
+func TestDialDatabaseTunnelCacheAndNonBlockingDial(t *testing.T) {
+	m := testManager(t)
+	ctx := context.Background()
+	inst, err := m.Create(ctx, "owner", Input{Name: "TunnelCache", Engine: "redis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := m.get("owner", inst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := m.issueTLS(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.saveSecrets(r, secret{Admin: "admin", Password: "pass", TLS: material}); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair(material.PEM, material.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tlsProbes atomic.Int32
+	listener, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{pair},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			tlsProbes.Add(1)
+			_ = conn.(*tls.Conn).Handshake()
+			_ = conn.Close()
+		}
+	}()
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	r.State, r.Action, r.TLSValidated = "running", "", true
+	r.Port, r.ReservedPort = port, port
+	if err := m.save(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.setPort(&r, port); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.ready[r.ID] = "stamp-1"
+	m.mu.Unlock()
+
+	var dialCalls atomic.Int32
+	var failDial atomic.Bool
+	dialBlocked := make(chan struct{}, 1)
+	releaseDial := make(chan struct{})
+	var blockOnce sync.Once
+	m.dialTunnel = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCalls.Add(1)
+		if failDial.Load() {
+			return nil, errors.New("dial failed")
+		}
+		blockOnce.Do(func() {
+			dialBlocked <- struct{}{}
+			<-releaseDial
+		})
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	// First dial (cache miss) must perform TLS probe, then release m.mu before calling dialTunnel.
+	done := make(chan error, 1)
+	go func() {
+		conn, err := m.dialDatabaseTunnel(ctx, "owner", r.ID)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		done <- err
+	}()
+	<-dialBlocked
+	// If m.mu were held during dialTunnel, List would deadlock.
+	listDone := make(chan error, 1)
+	go func() {
+		_, err := m.List(ctx, "owner")
+		listDone <- err
+	}()
+	select {
+	case err := <-listDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseDial)
+		t.Fatal("m.mu was held during dialDatabaseTunnel DialContext")
+	}
+	close(releaseDial)
+	if err := <-done; err != nil {
+		t.Fatalf("first dial failed: %v", err)
+	}
+	if tlsProbes.Load() != 1 || dialCalls.Load() != 1 {
+		t.Fatalf("unexpected counts after miss: probes=%d dials=%d", tlsProbes.Load(), dialCalls.Load())
+	}
+
+	// Second dial (cache hit) must skip TLS probe and SQLite reads.
+	conn, err := m.dialDatabaseTunnel(ctx, "owner", r.ID)
+	if err != nil {
+		t.Fatalf("cached dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if tlsProbes.Load() != 1 || dialCalls.Load() != 2 {
+		t.Fatalf("cache hit should skip TLS probe: probes=%d dials=%d", tlsProbes.Load(), dialCalls.Load())
+	}
+
+	// Dial error must invalidate cache entry so next dial re-probes TLS.
+	failDial.Store(true)
+	if _, err := m.dialDatabaseTunnel(ctx, "owner", r.ID); err == nil {
+		t.Fatal("expected dial error")
+	}
+	failDial.Store(false)
+	conn, err = m.dialDatabaseTunnel(ctx, "owner", r.ID)
+	if err != nil {
+		t.Fatalf("dial after error invalidation failed: %v", err)
+	}
+	_ = conn.Close()
+	if tlsProbes.Load() != 2 || dialCalls.Load() != 4 {
+		t.Fatalf("expected re-probe after dial error: probes=%d dials=%d", tlsProbes.Load(), dialCalls.Load())
+	}
+
+	// Stamp change in m.ready must invalidate cache.
+	m.mu.Lock()
+	m.ready[r.ID] = "stamp-2"
+	m.mu.Unlock()
+	conn, err = m.dialDatabaseTunnel(ctx, "owner", r.ID)
+	if err != nil {
+		t.Fatalf("dial after stamp change failed: %v", err)
+	}
+	_ = conn.Close()
+	if tlsProbes.Load() != 3 {
+		t.Fatalf("expected re-probe after stamp change, got %d", tlsProbes.Load())
+	}
+}
+
+func TestCollectMetricsStorageThrottle(t *testing.T) {
+	m := testManager(t)
+	r := record{Instance: Instance{ID: "db-storage-throttle", Engine: "postgresql"}}
+	var measureCalls, totalCalls atomic.Int32
+	var reported uint64 = 4096
+	collector := func(_ context.Context, _ record, measureStorage bool) (Metric, error) {
+		totalCalls.Add(1)
+		sample := Metric{Time: time.Now().UnixMilli(), CPU: 1.5}
+		if measureStorage {
+			measureCalls.Add(1)
+			v := reported
+			sample.Storage = &v
+		}
+		return sample, nil
+	}
+
+	// Tick 1: measures storage.
+	s1, err := m.collectMetrics(context.Background(), r, collector)
+	if err != nil || s1.Storage == nil || *s1.Storage != 4096 {
+		t.Fatalf("tick 1: %+v (%v)", s1, err)
+	}
+	// Tick 2: within 5 minutes -> skips storage measurement and reuses cached bytes.
+	s2, err := m.collectMetrics(context.Background(), r, collector)
+	if err != nil || s2.Storage == nil || *s2.Storage != 4096 {
+		t.Fatalf("tick 2: %+v (%v)", s2, err)
+	}
+	if measureCalls.Load() != 1 || totalCalls.Load() != 2 {
+		t.Fatalf("expected 1 storage measurement across 2 ticks, got measure=%d total=%d", measureCalls.Load(), totalCalls.Load())
+	}
+
+	// Simulate 5+ minutes elapsed -> next tick measures storage again.
+	m.mu.Lock()
+	entry := m.lastStorage[r.ID]
+	entry.at = time.Now().Add(-6 * time.Minute)
+	m.lastStorage[r.ID] = entry
+	m.mu.Unlock()
+	reported = 8192
+
+	s3, err := m.collectMetrics(context.Background(), r, collector)
+	if err != nil || s3.Storage == nil || *s3.Storage != 8192 {
+		t.Fatalf("tick 3: %+v (%v)", s3, err)
+	}
+	if measureCalls.Load() != 2 || totalCalls.Load() != 3 {
+		t.Fatalf("expected 2 storage measurements across 3 ticks, got measure=%d total=%d", measureCalls.Load(), totalCalls.Load())
+	}
+}
+
+func TestSaveIfChangedLockedDirtyCheck(t *testing.T) {
+	m := testManager(t)
+	inst, err := m.Create(context.Background(), "owner", Input{Name: "DirtyCheck", Engine: "postgresql"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := m.get("owner", inst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.mu.Lock()
+	err = m.saveIfChangedLocked(r)
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.db.Exec(`CREATE TRIGGER deny_unchanged_db_update BEFORE UPDATE OF data ON hosted_databases
+		BEGIN SELECT RAISE(ABORT, 'unexpected database write'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unchanged record (and transient view-only fields) must skip SQLite UPDATE.
+	r.LANHosts = []string{"192.168.1.10"}
+	r.Latest = &Metric{CPU: 10}
+	m.mu.Lock()
+	err = m.saveIfChangedLocked(r)
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatalf("unchanged record triggered SQLite write: %v", err)
+	}
+
+	// Dirty record must attempt SQLite UPDATE.
+	r.Name = "DirtyCheckUpdated"
+	m.mu.Lock()
+	err = m.saveIfChangedLocked(r)
+	m.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "unexpected database write") {
+		t.Fatalf("dirty record did not execute SQLite write: %v", err)
+	}
+
+	if _, err := m.db.Exec("DROP TRIGGER deny_unchanged_db_update"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	err = m.saveIfChangedLocked(r)
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cloudforge/core/internal/databases"
 	"cloudforge/core/internal/persistence"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -462,4 +463,73 @@ func TestJobConcurrencyAndPersistence(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("job did not finish")
+}
+
+func TestUploadPacerAndLoopbackBypass(t *testing.T) {
+	for _, tc := range []struct {
+		url      string
+		loopback bool
+	}{
+		{"http://127.0.0.1:8080/upload", true},
+		{"http://localhost:9000/bucket/key", true},
+		{"http://[::1]:8080/upload", true},
+		{"https://sub.localhost/upload", true},
+		{"https://www.googleapis.com/upload/drive/v3/files", false},
+		{"https://acct.r2.cloudflarestorage.com/bucket/key", false},
+	} {
+		if got := isLoopbackTarget(tc.url); got != tc.loopback {
+			t.Fatalf("isLoopbackTarget(%q) = %v, want %v", tc.url, got, tc.loopback)
+		}
+	}
+
+	payload := bytes.Repeat([]byte("A"), 256*1024)
+
+	// Loopback URLs must bypass pacing even with a tiny rate limit.
+	t.Setenv("CLOUDFORGE_SNAPSHOT_UPLOAD_MBPS", "0.001")
+	for _, loopURL := range []string{
+		"http://127.0.0.1:12345/upload",
+		"http://localhost:12345/upload",
+		"http://[::1]:12345/upload",
+	} {
+		start := time.Now()
+		got, err := io.ReadAll(newPacedBodyReader(t.Context(), payload, loopURL))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("loopback read %s failed: len=%d err=%v", loopURL, len(got), err)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("loopback upload %s was paced unexpectedly (%s)", loopURL, elapsed)
+		}
+	}
+
+	// Setting 0 disables pacing for remote URLs too.
+	t.Setenv("CLOUDFORGE_SNAPSHOT_UPLOAD_MBPS", "0")
+	start := time.Now()
+	got, err := io.ReadAll(newPacedBodyReader(t.Context(), payload, "https://www.googleapis.com/upload"))
+	if err != nil || !bytes.Equal(got, payload) || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("disabled pacer failed: err=%v elapsed=%s", err, time.Since(start))
+	}
+
+	// Non-loopback URL with 1 MiB/s pacing on 300 KiB payload should throttle (>150ms).
+	t.Setenv("CLOUDFORGE_SNAPSHOT_UPLOAD_MBPS", "1")
+	pacedPayload := bytes.Repeat([]byte("B"), 300*1024)
+	snapshotUploadPacer.reset()
+
+	start = time.Now()
+	got, err = io.ReadAll(newPacedBodyReader(t.Context(), pacedPayload, "https://www.googleapis.com/upload/drive/v3/files"))
+	elapsed := time.Since(start)
+	if err != nil || !bytes.Equal(got, pacedPayload) {
+		t.Fatalf("paced read failed: len=%d err=%v", len(got), err)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("expected paced upload >=150ms, finished in %s", elapsed)
+	}
+
+	// Context cancellation aborts pacing promptly.
+	t.Setenv("CLOUDFORGE_SNAPSHOT_UPLOAD_MBPS", "0.01")
+	snapshotUploadPacer.reset()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	if _, err := io.ReadAll(newPacedBodyReader(ctx, pacedPayload, "https://acct.r2.cloudflarestorage.com/bucket/key")); err == nil {
+		t.Fatal("expected context cancellation error")
+	}
 }
