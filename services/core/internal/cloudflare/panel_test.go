@@ -179,6 +179,7 @@ func TestLocalTunnelHealthDecoupledFromPanelAndUnpublishPreservesServices(t *tes
 	readyStatus = http.StatusServiceUnavailable
 	readyCount = 0
 	readyMu.Unlock()
+	m.invalidateStatusCache()
 	if st := m.Status(ctx); st["connected"] != false || st["status"] != "connecting" {
 		t.Fatalf("expected disconnected status when /ready returns 503: %+v", st)
 	}

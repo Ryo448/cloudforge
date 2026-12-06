@@ -349,22 +349,24 @@ func (m *Manager) localRun(binary string, cfg model.CloudConfig) (*exec.Cmd, err
 		fmt.Fprintf(&contents, "  - hostname: %s\n    service: \"http_status:404\"\n", strconv.Quote(cfg.RetiredAdminHost))
 	}
 	// The Core checks the Host against the panel (when published) and registered HTTP projects.
-	fmt.Fprintf(&contents, "  - service: %s\n", strconv.Quote(m.Origin))
+	fmt.Fprintf(&contents, "  - service: %s\n    originRequest:\n      http2Origin: true\n      keepAliveConnections: 100\n      keepAliveTimeout: 90s\n      connectTimeout: 10s\n      noHappyEyeballs: true\n", strconv.Quote(m.Origin))
 	home := m.localHome()
 	config := filepath.Join(home, "config.yml")
 	if err := os.WriteFile(config, []byte(contents.String()), 0600); err != nil {
 		return nil, err
 	}
-	args := []string{"--no-autoupdate", "tunnel"}
+	args := []string{"--no-autoupdate", "tunnel", "--protocol", tunnelProtocol()}
 	if addr, err := reserveLoopbackAddr(); err == nil {
 		m.mu.Lock()
 		m.localMetricsAddr = addr
+		m.statusCache = statusCacheEntry{}
 		m.mu.Unlock()
 		args = append(args, "--metrics", addr)
 	}
 	args = append(args, "--config", config, "run", cfg.TunnelID)
 	cmd := exec.Command(binary, args...)
 	cmd.Dir, cmd.Env = home, connectorEnv(home)
+	m.attachTunnelLogs(cmd)
 	return cmd, nil
 }
 
