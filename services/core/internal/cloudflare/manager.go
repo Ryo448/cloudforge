@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"cloudforge/core/internal/auth"
+	"cloudforge/core/internal/logging"
 	"cloudforge/core/internal/model"
 	"cloudforge/core/internal/persistence"
 	"cloudforge/core/internal/processes"
@@ -42,9 +43,65 @@ type Manager struct {
 	runLocalCLI              func(context.Context, ...string) ([]byte, error)
 	localMetricsAddr         string
 	checkLocalTunnel         func(context.Context, model.CloudConfig) (bool, error)
+	statusCache              statusCacheEntry
 	databaseTunnels          []DatabaseTunnel
 	databaseRelays           map[string]databaseRelay
 	databaseTunnelConfigured bool
+}
+
+const statusCacheTTL = 5 * time.Second
+
+type statusCacheEntry struct {
+	tunnelID  string
+	mode      string
+	pid       int
+	metrics   string
+	connected bool
+	state     string
+	checkedAt time.Time
+}
+
+func tunnelProtocol() string {
+	proto := strings.ToLower(strings.TrimSpace(os.Getenv("CLOUDFORGE_TUNNEL_PROTOCOL")))
+	switch proto {
+	case "http2", "quic", "auto":
+		return proto
+	default:
+		return "http2"
+	}
+}
+
+func httpOriginRequest() map[string]any {
+	return map[string]any{
+		"http2Origin":          true,
+		"keepAliveConnections": 100,
+		"keepAliveTimeout":     90,
+		"connectTimeout":       10,
+		"noHappyEyeballs":      true,
+	}
+}
+
+func (m *Manager) attachTunnelLogs(cmd *exec.Cmd) {
+	if cmd == nil || m.DataDir == "" {
+		return
+	}
+	_ = os.MkdirAll(m.DataDir, 0700)
+	logWriter := logging.New(filepath.Join(m.DataDir, "cloudflared.log"))
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
+}
+
+func (m *Manager) remoteRunCommand(binary, token string) *exec.Cmd {
+	cmd := exec.Command(binary, "--no-autoupdate", "tunnel", "--protocol", tunnelProtocol(), "run")
+	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
+	m.attachTunnelLogs(cmd)
+	return cmd
+}
+
+func (m *Manager) invalidateStatusCache() {
+	m.mu.Lock()
+	m.statusCache = statusCacheEntry{}
+	m.mu.Unlock()
 }
 
 func New(s persistence.Repository, dir, origin, installation string) *Manager {
@@ -64,28 +121,60 @@ func (m *Manager) Config() model.CloudConfig { m.mu.Lock(); defer m.mu.Unlock();
 func (m *Manager) Status(ctx context.Context) map[string]any {
 	m.mu.Lock()
 	cfg, state, last, pid := m.cfg, m.state, m.lastError, m.pid
+	metricsAddr := m.localMetricsAddr
+	hasHook := m.checkLocalTunnel != nil
+	cached := m.statusCache
 	m.mu.Unlock()
 	connected := false
-	if cfg.Mode == "local" && pid > 0 {
-		ok, _ := m.localTunnelConnected(ctx, cfg)
-		connected = ok
-		if connected {
-			state = "connected"
+	shouldCheck := (cfg.Mode == "local" && pid > 0) || (cfg.TunnelID != "" && cfg.Mode != "local")
+	if shouldCheck {
+		if !hasHook &&
+			cached.tunnelID == cfg.TunnelID &&
+			cached.mode == cfg.Mode &&
+			cached.pid == pid &&
+			cached.metrics == metricsAddr &&
+			!cached.checkedAt.IsZero() &&
+			time.Since(cached.checkedAt) < statusCacheTTL {
+			connected = cached.connected
+			state = cached.state
 		} else {
-			state = "connecting"
-		}
-	} else if cfg.TunnelID != "" && cfg.Mode != "local" {
-		var conns []map[string]any
-		check, cancel := context.WithTimeout(ctx, 4*time.Second)
-		if e := m.Client.Call(check, "GET", "/accounts/"+cfg.AccountID+"/cfd_tunnel/"+cfg.TunnelID+"/connections", nil, &conns); e == nil {
-			connected = len(conns) > 0
-			if connected {
-				state = "connected"
-			} else if pid > 0 {
-				state = "connecting"
+			if cfg.Mode == "local" && pid > 0 {
+				ok, _ := m.localTunnelConnected(ctx, cfg)
+				connected = ok
+				if connected {
+					state = "connected"
+				} else {
+					state = "connecting"
+				}
+			} else if cfg.TunnelID != "" && cfg.Mode != "local" {
+				var conns []map[string]any
+				check, cancel := context.WithTimeout(ctx, 4*time.Second)
+				if e := m.Client.Call(check, "GET", "/accounts/"+cfg.AccountID+"/cfd_tunnel/"+cfg.TunnelID+"/connections", nil, &conns); e == nil {
+					connected = len(conns) > 0
+					if connected {
+						state = "connected"
+					} else if pid > 0 {
+						state = "connecting"
+					}
+				}
+				cancel()
+			}
+			if !hasHook && ctx.Err() == nil {
+				m.mu.Lock()
+				if m.cfg.TunnelID == cfg.TunnelID && m.cfg.Mode == cfg.Mode && m.pid == pid && m.localMetricsAddr == metricsAddr {
+					m.statusCache = statusCacheEntry{
+						tunnelID:  cfg.TunnelID,
+						mode:      cfg.Mode,
+						pid:       pid,
+						metrics:   metricsAddr,
+						connected: connected,
+						state:     state,
+						checkedAt: time.Now(),
+					}
+				}
+				m.mu.Unlock()
 			}
 		}
-		cancel()
 	}
 	pending, _ := m.Store.PendingOperations()
 	panelPublished := !cfg.PanelDisabled && cfg.AdminHost != ""
@@ -136,10 +225,10 @@ type journal struct {
 func (m *Manager) ingress(ctx context.Context, cfg model.CloudConfig, routes []model.Route) error {
 	rules := []ingressRule{}
 	if !cfg.PanelDisabled && cfg.AdminHost != "" {
-		rules = append(rules, ingressRule{Hostname: cfg.AdminHost, Service: m.Origin})
+		rules = append(rules, ingressRule{Hostname: cfg.AdminHost, Service: m.Origin, OriginRequest: httpOriginRequest()})
 	}
 	for _, r := range routes {
-		rules = append(rules, ingressRule{Hostname: r.Hostname, Service: m.Origin})
+		rules = append(rules, ingressRule{Hostname: r.Hostname, Service: m.Origin, OriginRequest: httpOriginRequest()})
 	}
 	rules = append(rules, m.databaseTunnelIngress(cfg)...)
 	rules = append(rules, ingressRule{Service: "http_status:404"})
@@ -436,6 +525,7 @@ func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.done = make(chan struct{})
+	m.statusCache = statusCacheEntry{}
 	cfg := m.cfg
 	m.restoreDatabaseRelays(cfg)
 	m.mu.Unlock()
@@ -445,6 +535,7 @@ func (m *Manager) Start() {
 			m.cancel = nil
 			m.pid = 0
 			m.localMetricsAddr = ""
+			m.statusCache = statusCacheEntry{}
 			close(m.done)
 			m.mu.Unlock()
 		}()
@@ -465,8 +556,9 @@ func (m *Manager) Start() {
 						var token string
 						token, secretError = m.Client.Vault.Get("tunnel-token")
 						e = secretError
-						cmd = exec.Command(binary, "--no-autoupdate", "tunnel", "run")
-						cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
+						if e == nil {
+							cmd = m.remoteRunCommand(binary, token)
+						}
 					}
 				}
 			}
@@ -484,6 +576,7 @@ func (m *Manager) Start() {
 						m.state = "connecting"
 						m.lastError = ""
 						m.pid = cmd.Process.Pid
+						m.statusCache = statusCacheEntry{}
 						m.mu.Unlock()
 						done := make(chan struct{})
 						go func() { _ = cmd.Wait(); close(done) }()
@@ -495,6 +588,7 @@ func (m *Manager) Start() {
 						tree.Close()
 						m.mu.Lock()
 						m.pid = 0
+						m.statusCache = statusCacheEntry{}
 						m.mu.Unlock()
 						if ctx.Err() != nil {
 							return
@@ -509,6 +603,7 @@ func (m *Manager) Start() {
 			if e != nil && secretError == nil {
 				m.lastError = e.Error()
 			}
+			m.statusCache = statusCacheEntry{}
 			m.mu.Unlock()
 			attempt++
 			select {
@@ -533,10 +628,12 @@ func (m *Manager) Stop() {
 func (m *Manager) stopConnector() {
 	m.mu.Lock()
 	cancel, done := m.cancel, m.done
+	m.statusCache = statusCacheEntry{}
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 		<-done
+		m.invalidateStatusCache()
 	}
 }
 func (m *Manager) Recover(ctx context.Context) error {
