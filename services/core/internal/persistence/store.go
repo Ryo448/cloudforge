@@ -10,6 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -21,6 +22,10 @@ type Store struct {
 	DB               *sql.DB
 	EnvironmentVault EnvironmentVault
 	envMu            sync.Mutex
+	routesMu         sync.RWMutex
+	routesCached     bool
+	routesCache      []model.Route
+	routesGen        uint64
 }
 
 func Open(path string) (*Store, error) {
@@ -33,7 +38,16 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{DB: db, EnvironmentVault: environmentVault(path)}
-	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA busy_timeout=5000", "CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY)"} {
+	for _, q := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA synchronous=NORMAL",
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA temp_store=MEMORY",
+		"PRAGMA cache_size=-16000",
+		"PRAGMA wal_autocheckpoint=1000",
+		"CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY)",
+	} {
 		if _, err = db.Exec(q); err != nil {
 			db.Close()
 			return nil, err
@@ -123,6 +137,7 @@ func (s *Store) SaveProject(p model.Project) error {
 	return e
 }
 func (s *Store) DeleteProject(id string) error {
+	defer s.invalidateRoutes()
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -156,6 +171,7 @@ func (s *Store) Desired(id, state string) error {
 	return s.SaveProject(p)
 }
 func (s *Store) SaveProjectPort(p model.Project) error {
+	defer s.invalidateRoutes()
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -227,7 +243,24 @@ func (s *Store) SaveDependencies(d model.Dependencies) error {
 	_, e = s.DB.Exec("INSERT INTO project_dependencies(project_id,data) VALUES(?,?) ON CONFLICT(project_id) DO UPDATE SET data=excluded.data", d.ProjectID, string(raw))
 	return e
 }
+func (s *Store) invalidateRoutes() {
+	s.routesMu.Lock()
+	s.routesCached = false
+	s.routesCache = nil
+	s.routesGen++
+	s.routesMu.Unlock()
+}
+
 func (s *Store) Routes() ([]model.Route, error) {
+	s.routesMu.RLock()
+	if s.routesCached {
+		out := slices.Clone(s.routesCache)
+		s.routesMu.RUnlock()
+		return out, nil
+	}
+	gen := s.routesGen
+	s.routesMu.RUnlock()
+
 	rows, e := s.DB.Query("SELECT data FROM project_routes")
 	if e != nil {
 		return nil, e
@@ -245,9 +278,20 @@ func (s *Store) Routes() ([]model.Route, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
+
+	s.routesMu.Lock()
+	if s.routesGen == gen && !s.routesCached {
+		s.routesCache = slices.Clone(out)
+		s.routesCached = true
+	}
+	s.routesMu.Unlock()
+	return out, nil
 }
 func (s *Store) SaveRoute(r model.Route) error {
+	defer s.invalidateRoutes()
 	raw, e := json.Marshal(r)
 	if e != nil {
 		return e
@@ -256,6 +300,7 @@ func (s *Store) SaveRoute(r model.Route) error {
 	return e
 }
 func (s *Store) DeleteRoute(projectID string) error {
+	defer s.invalidateRoutes()
 	_, err := s.DB.Exec("DELETE FROM project_routes WHERE project_id=?", projectID)
 	return err
 }

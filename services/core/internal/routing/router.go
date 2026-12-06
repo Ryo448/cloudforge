@@ -22,6 +22,61 @@ type Router struct {
 	Development bool
 	once        sync.Once
 	transport   *http.Transport
+	mu          sync.RWMutex
+	proxies     map[int]*httputil.ReverseProxy
+}
+
+func (r *Router) sharedTransport() *http.Transport {
+	r.once.Do(func() {
+		r.transport = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 60 * time.Second,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			WriteBufferSize:       32 * 1024,
+			ReadBufferSize:        32 * 1024,
+		}
+	})
+	return r.transport
+}
+
+func (r *Router) proxyForPort(port int) *httputil.ReverseProxy {
+	r.mu.RLock()
+	if proxy, ok := r.proxies[port]; ok {
+		r.mu.RUnlock()
+		return proxy
+	}
+	r.mu.RUnlock()
+
+	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = r.sharedTransport()
+	proxy.FlushInterval = -1
+	original := proxy.Director
+	proxy.Director = func(q *http.Request) {
+		original(q)
+		q.Header.Del("Forwarded")
+		q.Header.Del("X-Forwarded-Host")
+		q.Header.Del("X-Forwarded-For")
+		q.Header.Set("X-Forwarded-Proto", "https")
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, _ error) {
+		r.showError(w, req, "port")
+	}
+
+	r.mu.Lock()
+	if r.proxies == nil {
+		r.proxies = make(map[int]*httputil.ReverseProxy)
+	}
+	if existing, ok := r.proxies[port]; ok {
+		r.mu.Unlock()
+		return existing
+	}
+	r.proxies[port] = proxy
+	r.mu.Unlock()
+	return proxy
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -53,24 +108,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			r.showError(w, req, "offline")
 			return
 		}
-		target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", route.Port))
-		proxy := httputil.NewSingleHostReverseProxy(target)
-		r.once.Do(func() {
-			r.transport = &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext, ResponseHeaderTimeout: 30 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second}
-		})
-		proxy.Transport = r.transport
-		original := proxy.Director
-		proxy.Director = func(q *http.Request) {
-			original(q)
-			q.Header.Del("Forwarded")
-			q.Header.Del("X-Forwarded-Host")
-			q.Header.Del("X-Forwarded-For")
-			q.Header.Set("X-Forwarded-Proto", "https")
-		}
-		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
-			r.showError(w, req, "port")
-		}
-		proxy.ServeHTTP(w, req)
+		r.proxyForPort(route.Port).ServeHTTP(w, req)
 		return
 	}
 	r.showError(w, req, "not-found")

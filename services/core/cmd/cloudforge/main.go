@@ -180,7 +180,7 @@ func run() error {
 		}
 	}()
 	admin := &http.Server{Handler: http.HandlerFunc(server.Local), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 * 1024}
-	public := &http.Server{Handler: &routing.Router{Store: s, Cloud: cf, Supervisor: sup, Dashboard: http.HandlerFunc(server.Public), Development: *development}, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 * 1024}
+	public := newPublicServer(&routing.Router{Store: s, Cloud: cf, Supervisor: sup, Dashboard: http.HandlerFunc(server.Public), Development: *development})
 	errch := make(chan error, 2)
 	go func() { errch <- admin.Serve(adminListener) }()
 	go func() { errch <- public.Serve(publicListener) }()
@@ -197,4 +197,17 @@ func run() error {
 	_ = admin.Shutdown(shutdown)
 	_ = public.Shutdown(shutdown)
 	return nil
+}
+
+func newPublicServer(handler http.Handler) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 * 1024,
+		Protocols:         protocols,
+	}
 }
