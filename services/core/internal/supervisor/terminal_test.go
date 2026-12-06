@@ -40,6 +40,7 @@ func TestTerminalDisconnectPreservesSessionAndHistory(t *testing.T) {
 
 func TestTerminalRedrawsStayOutOfProjectLogs(t *testing.T) {
 	book := NewLogbook(t.TempDir(), "project")
+	defer book.Close()
 	terminal := newTerminalSession()
 	logs := &terminalLogWriter{book: book}
 	output := io.MultiWriter(terminal, logs)
