@@ -49,3 +49,20 @@ func TestErrorPagesEmbedVisibleImages(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorPageAssetsAreCachedAcrossCalls(t *testing.T) {
+	first := loadErrorAssets()
+	second := loadErrorAssets()
+	if first != second {
+		t.Fatal("expected loadErrorAssets to return the same cached pointer")
+	}
+	if !first.brandOK || first.brandMark == "" {
+		t.Fatal("expected cached brand mark")
+	}
+	if first.poppins600 == "" || first.poppins700 == "" || first.sans400 == "" || first.sans600 == "" || first.mono400 == "" {
+		t.Fatal("expected all 5 WOFF2 fonts cached")
+	}
+	if len(first.mascots) == 0 {
+		t.Fatal("expected cached mascot assets")
+	}
+}

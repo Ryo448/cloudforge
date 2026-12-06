@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"html/template"
 	"net/http"
+	"sync"
 )
 
 //go:embed fonts/*.woff2 mascots/*.webp
@@ -153,41 +154,83 @@ var errorPageTemplate = template.Must(template.New("error-page").Parse(`<!doctyp
 </body>
 </html>`))
 
+type cachedErrorAssets struct {
+	brandMark  template.URL
+	brandOK    bool
+	poppins600 template.URL
+	poppins700 template.URL
+	sans400    template.URL
+	sans600    template.URL
+	mono400    template.URL
+	mascots    map[string]template.URL
+}
+
+var (
+	errorAssetsOnce sync.Once
+	errorAssets     cachedErrorAssets
+)
+
+func loadErrorAssets() *cachedErrorAssets {
+	errorAssetsOnce.Do(func() {
+		encodeDataURL := func(path, mime string) (template.URL, bool) {
+			data, err := mascotFiles.ReadFile(path)
+			if err != nil {
+				return "", false
+			}
+			return template.URL("data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)), true
+		}
+		fontURL := func(name string) template.URL {
+			u, _ := encodeDataURL("fonts/"+name, "font/woff2")
+			return u
+		}
+
+		errorAssets.brandMark, errorAssets.brandOK = encodeDataURL("mascots/cloudforge-mark.webp", "image/webp")
+		errorAssets.poppins600 = fontURL("poppins-600.woff2")
+		errorAssets.poppins700 = fontURL("poppins-700.woff2")
+		errorAssets.sans400 = fontURL("ibm-plex-sans-400.woff2")
+		errorAssets.sans600 = fontURL("ibm-plex-sans-600.woff2")
+		errorAssets.mono400 = fontURL("ibm-plex-mono-400.woff2")
+
+		errorAssets.mascots = make(map[string]template.URL, len(routeErrors))
+		for _, re := range routeErrors {
+			if _, exists := errorAssets.mascots[re.mascot]; exists {
+				continue
+			}
+			if u, ok := encodeDataURL("mascots/"+re.mascot, "image/webp"); ok {
+				errorAssets.mascots[re.mascot] = u
+			}
+		}
+	})
+	return &errorAssets
+}
+
 func (r *Router) showError(w http.ResponseWriter, req *http.Request, kind string) {
+	assets := loadErrorAssets()
+	if !assets.brandOK {
+		http.Error(w, "Serviço temporariamente indisponível", http.StatusServiceUnavailable)
+		return
+	}
 	page, ok := routeErrors[kind]
 	if !ok {
 		page = routeErrors["internal"]
 	}
-	assetName := page.mascot
-	if _, err := mascotFiles.ReadFile("mascots/" + assetName); err != nil {
+	mascotURL, ok := assets.mascots[page.mascot]
+	if !ok {
 		page = routeErrors["internal"]
-		assetName = page.mascot
-	}
-	asset, err := mascotFiles.ReadFile("mascots/" + assetName)
-	if err != nil {
-		http.Error(w, "Serviço temporariamente indisponível", http.StatusServiceUnavailable)
-		return
-	}
-	brandMark, err := mascotFiles.ReadFile("mascots/cloudforge-mark.webp")
-	if err != nil {
-		http.Error(w, "Serviço temporariamente indisponível", http.StatusServiceUnavailable)
-		return
-	}
-	fontURL := func(name string) template.URL {
-		font, err := mascotFiles.ReadFile("fonts/" + name)
-		if err != nil {
-			return ""
+		mascotURL, ok = assets.mascots[page.mascot]
+		if !ok {
+			http.Error(w, "Serviço temporariamente indisponível", http.StatusServiceUnavailable)
+			return
 		}
-		return template.URL("data:font/woff2;base64," + base64.StdEncoding.EncodeToString(font))
 	}
 	content := errorPage{
 		Title: page.title, Message: page.message, Guidance: page.guidance,
 		Status: page.status, Host: req.Host, RequestURI: req.URL.RequestURI(),
-		Mascot: template.URL("data:image/webp;base64," + base64.StdEncoding.EncodeToString(asset)), MascotAlt: page.mascotAlt,
-		BrandMark:  template.URL("data:image/webp;base64," + base64.StdEncoding.EncodeToString(brandMark)),
-		Poppins600: fontURL("poppins-600.woff2"), Poppins700: fontURL("poppins-700.woff2"),
-		Sans400: fontURL("ibm-plex-sans-400.woff2"), Sans600: fontURL("ibm-plex-sans-600.woff2"),
-		Mono400: fontURL("ibm-plex-mono-400.woff2"),
+		Mascot: mascotURL, MascotAlt: page.mascotAlt,
+		BrandMark:  assets.brandMark,
+		Poppins600: assets.poppins600, Poppins700: assets.poppins700,
+		Sans400: assets.sans400, Sans600: assets.sans600,
+		Mono400: assets.mono400,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
