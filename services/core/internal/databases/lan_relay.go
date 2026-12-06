@@ -60,6 +60,10 @@ func serveDatabaseRelay(ctx context.Context, listener *net.TCPListener, allowed 
 
 func forwardDatabase(ctx context.Context, client, upstream *net.TCPConn) {
 	defer upstream.Close()
+	_ = client.SetKeepAlive(true)
+	_ = client.SetKeepAlivePeriod(30 * time.Second)
+	_ = upstream.SetKeepAlive(true)
+	_ = upstream.SetKeepAlivePeriod(30 * time.Second)
 	stop := context.AfterFunc(ctx, func() {
 		_ = client.Close()
 		_ = upstream.Close()

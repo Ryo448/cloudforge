@@ -532,3 +532,79 @@ func TestSecondaryUsernameChangePropagatesToPrimary(t *testing.T) {
 		return gerr == nil && grant.Username == "novox" && grant.Scope == ScopeUnified
 	}, "primary revoked federated session and updated grant username")
 }
+
+func TestSaveNodeInventoryDedup(t *testing.T) {
+	y := newNodeFixture(t, "node-y-inv", "Notebook Y", "admin", "password-notebook-y-123")
+	if got := New(y.store.DB, "node-default", y.auth, y.vault, true).InventoryInterval; got != 15*time.Second {
+		t.Fatalf("expected default InventoryInterval 15s, got %s", got)
+	}
+
+	const nodeID = "node-x-inv"
+	now := time.Now().Unix()
+	if _, err := y.store.DB.Exec(
+		`INSERT INTO cluster_nodes(id,display_name,access_slug,hostname,os,arch,public_key_pem,public_key_fingerprint,status,verification_code,invite_id,login_enabled,delegated_ops,requested_at,approved_at,last_seen_at,last_inventory_at)
+		 VALUES(?,?,?,?,?,?,?,?,'approved','', '',1,'[]',?,?,?,?)`,
+		nodeID, "Notebook X", "notebook-x", "host-x", "windows", "amd64", "pem", "fp-inv", now, now, now, 0,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	msg := InventorySyncMsg{
+		Seq:          1,
+		SyncedAt:     now,
+		Hostname:     "host-x",
+		OS:           "windows",
+		Arch:         "amd64",
+		Tunnel:       TunnelHealthReport{Configured: true, Healthy: true, Status: "connected"},
+		DockerReady:  true,
+		DockerStatus: "running",
+		Projects:     []SanitizedProject{{ID: "p1", Name: "Projeto", Runtime: "node"}},
+		Databases:    []databases.Instance{{ID: "d1", Name: "Banco", Engine: "postgresql"}},
+		Users:        []RemoteUserSummary{{UserID: "u1", Username: "admin", AuthEpoch: 1}},
+	}
+
+	// First write persists to SQLite.
+	if err := y.mgr.saveNodeInventory(nodeID, msg); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := y.store.DB.Exec(`CREATE TRIGGER deny_unchanged_inv_update BEFORE UPDATE ON cluster_inventory
+		BEGIN SELECT RAISE(ABORT, 'unexpected inventory write'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Identical inventory within 30s must skip SQLite write transaction.
+	msg.Seq = 2
+	msg.SyncedAt = now + 5
+	if err := y.mgr.saveNodeInventory(nodeID, msg); err != nil {
+		t.Fatalf("unchanged inventory triggered SQLite write: %v", err)
+	}
+
+	// Changing tunnel/docker/projects/databases/users must trigger SQLite write immediately.
+	msg.Tunnel.Healthy = false
+	if err := y.mgr.saveNodeInventory(nodeID, msg); err == nil || !strings.Contains(err.Error(), "unexpected inventory write") {
+		t.Fatalf("changed inventory did not write to SQLite: %v", err)
+	}
+
+	if _, err := y.store.DB.Exec("DROP TRIGGER deny_unchanged_inv_update"); err != nil {
+		t.Fatal(err)
+	}
+	if err := y.mgr.saveNodeInventory(nodeID, msg); err != nil {
+		t.Fatal(err)
+	}
+
+	// After 30s, even identical inventory must refresh SQLite.
+	y.mgr.inventoryCacheMu.Lock()
+	entry := y.mgr.inventoryCache[nodeID]
+	entry.writtenAt = time.Now().Add(-31 * time.Second)
+	y.mgr.inventoryCache[nodeID] = entry
+	y.mgr.inventoryCacheMu.Unlock()
+
+	if _, err := y.store.DB.Exec(`CREATE TRIGGER deny_unchanged_inv_update BEFORE UPDATE ON cluster_inventory
+		BEGIN SELECT RAISE(ABORT, 'unexpected inventory write'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := y.mgr.saveNodeInventory(nodeID, msg); err == nil || !strings.Contains(err.Error(), "unexpected inventory write") {
+		t.Fatalf("expired cache (>30s) did not refresh SQLite: %v", err)
+	}
+}

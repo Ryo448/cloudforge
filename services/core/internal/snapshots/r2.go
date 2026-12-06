@@ -1,7 +1,6 @@
 package snapshots
 
 import (
-	"bytes"
 	"cloudforge/core/internal/databases"
 	"cloudforge/core/internal/persistence"
 	"context"
@@ -594,7 +593,7 @@ func (r *r2Store) doSigned(ctx context.Context, cfg r2SavedConfig, creds r2Crede
 	}
 	var bodyReader io.Reader
 	if body != nil {
-		bodyReader = bytes.NewReader(body)
+		bodyReader = newPacedBodyReader(ctx, body, reqURL.String())
 	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL.String(), bodyReader)
 	if err != nil {

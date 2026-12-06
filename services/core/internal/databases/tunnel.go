@@ -45,10 +45,40 @@ func (m *Manager) OpenDatabaseTunnel(owner, id string) (int, context.CancelFunc,
 	return listener.Addr().(*net.TCPAddr).Port, stop, nil
 }
 
+const tunnelCacheTTL = 30 * time.Second
+
+func (m *Manager) dialTunnelTarget(ctx context.Context, port int) (net.Conn, error) {
+	addr := net.JoinHostPort(localHost, strconv.Itoa(port))
+	if m.dialTunnel != nil {
+		return m.dialTunnel(ctx, "tcp4", addr)
+	}
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	return dialer.DialContext(ctx, "tcp4", addr)
+}
+
 func (m *Manager) dialDatabaseTunnel(ctx context.Context, owner, id string) (net.Conn, error) {
+	key := tunnelCacheKey{owner: owner, id: id}
+	now := time.Now()
+
 	m.mu.Lock()
+	stamp := m.ready[id]
+	if cached, ok := m.tunnelCache[key]; ok && stamp != "" && cached.stamp == stamp && cached.port > 0 && now.Sub(cached.validatedAt) < tunnelCacheTTL {
+		m.mu.Unlock()
+		conn, err := m.dialTunnelTarget(ctx, cached.port)
+		if err != nil {
+			m.mu.Lock()
+			if cur, exists := m.tunnelCache[key]; exists && cur == cached {
+				delete(m.tunnelCache, key)
+			}
+			m.mu.Unlock()
+			return nil, err
+		}
+		return conn, nil
+	}
+
 	r, err := m.get(owner, id)
 	if err != nil || r.State != "running" || !m.tlsAvailable(r) || r.Port < 1 || r.Port != r.ReservedPort {
+		delete(m.tunnelCache, key)
 		m.mu.Unlock()
 		return nil, ErrUnavailable
 	}
@@ -65,11 +95,27 @@ func (m *Manager) dialDatabaseTunnel(ctx context.Context, owner, id string) (net
 	_ = probe.Close()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	current, err := m.get(owner, id)
 	if err != nil || current.State != "running" || current.Port != r.Port || started != m.ready[id] || !m.tlsAvailable(current) {
+		delete(m.tunnelCache, key)
+		m.mu.Unlock()
 		return nil, ErrUnavailable
 	}
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(localHost, strconv.Itoa(r.Port)))
+	if m.tunnelCache == nil {
+		m.tunnelCache = map[tunnelCacheKey]tunnelTarget{}
+	}
+	entry := tunnelTarget{port: r.Port, stamp: started, validatedAt: time.Now()}
+	m.tunnelCache[key] = entry
+	m.mu.Unlock()
+
+	conn, err := m.dialTunnelTarget(ctx, r.Port)
+	if err != nil {
+		m.mu.Lock()
+		if cur, exists := m.tunnelCache[key]; exists && cur == entry {
+			delete(m.tunnelCache, key)
+		}
+		m.mu.Unlock()
+		return nil, err
+	}
+	return conn, nil
 }

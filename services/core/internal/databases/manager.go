@@ -1,6 +1,7 @@
 package databases
 
 import (
+	"bytes"
 	"cloudforge/core/internal/persistence"
 	"context"
 	"database/sql"
@@ -21,8 +22,25 @@ var (
 	ErrUnavailable = errors.New("Docker local (Engine 28 ou superior, em modo Linux) indisponível")
 )
 
+type storageSample struct {
+	at    time.Time
+	bytes uint64
+}
+
+type tunnelCacheKey struct {
+	owner string
+	id    string
+}
+
+type tunnelTarget struct {
+	port        int
+	stamp       string
+	validatedAt time.Time
+}
+
 type Manager struct {
 	RemoveDatabaseTunnel func(context.Context, string, string) error
+	dialTunnel           func(context.Context, string, string) (net.Conn, error)
 	db                   *sql.DB
 	vault                persistence.EnvironmentVault
 	localKey             [32]byte
@@ -34,6 +52,11 @@ type Manager struct {
 	mu                   sync.Mutex
 	active               map[string]bool
 	ready                map[string]string
+	hbaReady             map[string]string
+	legacyClean          map[string]string
+	lastSaved            map[string][]byte
+	lastStorage          map[string]storageSample
+	tunnelCache          map[tunnelCacheKey]tunnelTarget
 	latest               map[string]Metric
 	retryAt              map[string]time.Time
 	lanHosts             map[string][]string
@@ -51,7 +74,11 @@ func New(store *persistence.Store, installationKey string) *Manager {
 		localKey:         deriveLocalKey(installationKey),
 		lanHosts:         make(map[string][]string),
 		firewallApproval: make(chan []int, 1),
-		active:           map[string]bool{}, ready: map[string]string{}, latest: map[string]Metric{}, retryAt: map[string]time.Time{}, jobs: make(chan struct{}, 4), wake: make(chan struct{}, 1)}
+		active:           map[string]bool{}, ready: map[string]string{},
+		hbaReady: map[string]string{}, legacyClean: map[string]string{},
+		lastSaved: map[string][]byte{}, lastStorage: map[string]storageSample{},
+		tunnelCache: map[tunnelCacheKey]tunnelTarget{},
+		latest:      map[string]Metric{}, retryAt: map[string]time.Time{}, jobs: make(chan struct{}, 4), wake: make(chan struct{}, 1)}
 }
 
 type View struct {
@@ -240,6 +267,10 @@ func (m *Manager) Change(owner, id string, change Change) (Instance, error) {
 	if err = m.save(r); err != nil {
 		return Instance{}, conflict(err)
 	}
+	delete(m.lastSaved, id)
+	if change.Action != "rename" {
+		m.clearRuntimeCacheLocked(id)
+	}
 	delete(m.retryAt, id)
 	m.notify()
 	return m.view(r), nil
@@ -267,6 +298,7 @@ func (m *Manager) Reveal(owner, id string) (Credentials, error) {
 	if err = m.saveRecordAndSecrets(r, s); err != nil {
 		return Credentials{}, err
 	}
+	delete(m.lastSaved, id)
 	return Credentials{Password: s.Password, URL: r.connection(s.Password)}, nil
 }
 
@@ -312,7 +344,7 @@ func (m *Manager) Run(ctx context.Context) {
 	}()
 	defer func() { stopMonitor(); <-lanDone }()
 
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -347,9 +379,11 @@ func (m *Manager) Run(ctx context.Context) {
 				if !starting && (r.State != "error" || r.Issue != ErrUnavailable.Error()) {
 					r.State, r.Issue = "error", ErrUnavailable.Error()
 					_ = m.save(r)
+					delete(m.lastSaved, r.ID)
 				}
 				delete(m.latest, r.ID)
 				delete(m.ready, r.ID)
+				m.clearRuntimeCacheLocked(r.ID)
 				continue
 			}
 			select {
@@ -371,11 +405,13 @@ func (m *Manager) Run(ctx context.Context) {
 					m.retryAt[r.ID] = time.Now().Add(30 * time.Second)
 					delete(m.latest, r.ID)
 					delete(m.ready, r.ID)
+					m.clearRuntimeCacheLocked(r.ID)
 					r.State, r.Issue = "error", err.Error()
 					r.CredentialsPending = false
 					if err := m.save(r); err != nil {
 						log.Print("bancos: falha ao persistir estado")
 					}
+					delete(m.lastSaved, r.ID)
 				} else {
 					delete(m.retryAt, r.ID)
 				}
@@ -394,8 +430,6 @@ func (m *Manager) Run(ctx context.Context) {
 }
 
 func (m *Manager) monitorDocker(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
 	var attempted bool
 	var startupDeadline time.Time
 	for {
@@ -419,10 +453,16 @@ func (m *Manager) monitorDocker(ctx context.Context) {
 			status = dockerStarting
 		}
 		m.setDockerStatus(status)
+		interval := time.Second
+		if status == dockerRunning {
+			interval = 15 * time.Second
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -453,6 +493,9 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 		delete(m.latest, r.ID)
 		delete(m.ready, r.ID)
 		delete(m.lanHosts, r.ID)
+		delete(m.lastSaved, r.ID)
+		delete(m.lastStorage, r.ID)
+		m.clearRuntimeCacheLocked(r.ID)
 		_, err := m.db.Exec("DELETE FROM hosted_databases WHERE id=?", r.ID)
 		return err
 	}
@@ -479,6 +522,9 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 		m.mu.Lock()
 		delete(m.ready, r.ID)
 		delete(m.latest, r.ID)
+		delete(m.lastSaved, r.ID)
+		delete(m.lastStorage, r.ID)
+		m.clearRuntimeCacheLocked(r.ID)
 		m.mu.Unlock()
 		return m.save(*r)
 	}
@@ -562,12 +608,19 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 		if err = m.docker.stageLegacy(ctx, *r, runtime); err != nil {
 			return err
 		}
+		m.mu.Lock()
+		m.clearRuntimeCacheLocked(r.ID)
+		m.mu.Unlock()
 		exists = false
 	}
 	if exists && runtime.Running && r.Action == "restart" {
 		if err = m.docker.lifecycle(ctx, *r, "stop", "--time", "15"); err != nil {
 			return err
 		}
+		m.mu.Lock()
+		delete(m.ready, r.ID)
+		m.clearRuntimeCacheLocked(r.ID)
+		m.mu.Unlock()
 		runtime.Running = false
 	}
 	if !exists || !runtime.Running {
@@ -581,15 +634,30 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 	stamp := runtime.StartedAt.String()
 	m.mu.Lock()
 	ready := m.ready[r.ID] == stamp
+	hbaReady := m.hbaReady[r.ID] == stamp
 	m.mu.Unlock()
 	if !ready {
 		if err = m.docker.configure(ctx, *r, s, s.TLS); err != nil {
 			return err
 		}
-	} else if r.Engine == "postgresql" {
+		if r.Engine == "postgresql" {
+			m.mu.Lock()
+			if m.hbaReady == nil {
+				m.hbaReady = map[string]string{}
+			}
+			m.hbaReady[r.ID] = stamp
+			m.mu.Unlock()
+		}
+	} else if r.Engine == "postgresql" && !hbaReady {
 		if err = m.docker.reconcilePostgresHBA(ctx, *r, false); err != nil {
 			return err
 		}
+		m.mu.Lock()
+		if m.hbaReady == nil {
+			m.hbaReady = map[string]string{}
+		}
+		m.hbaReady[r.ID] = stamp
+		m.mu.Unlock()
 	}
 	if r.Action == "password" || s.PendingPassword != "" {
 		if s.PendingPassword == "" {
@@ -658,23 +726,36 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 		}
 		m.mu.Lock()
 		m.ready[r.ID] = stamp
+		m.invalidateTunnelCacheLocked(r.ID)
+		delete(m.lastSaved, r.ID)
 		m.mu.Unlock()
 	} else if err = m.docker.ready(ctx, *r, s.TLS, password, runtime.LocalPort); err != nil {
 		return errors.New("falha ao verificar TLS e autenticação do banco local")
 	}
 
-	if err = m.docker.restoreNetworks(ctx, *r, runtime); err != nil {
-		return err
-	}
-	if err = m.docker.removeLegacy(ctx, *r); err != nil {
-		return err
+	m.mu.Lock()
+	legacyClean := m.legacyClean[r.ID] == stamp
+	m.mu.Unlock()
+	if !legacyClean {
+		if err = m.docker.restoreNetworks(ctx, *r, runtime); err != nil {
+			return err
+		}
+		if err = m.docker.removeLegacy(ctx, *r); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		if m.legacyClean == nil {
+			m.legacyClean = map[string]string{}
+		}
+		m.legacyClean[r.ID] = stamp
+		m.mu.Unlock()
 	}
 	if !ready || r.Action != "" || r.State != "running" {
 		r.Issue = ""
 	}
 	r.State, r.Action, r.StartedAt, r.TLSValidated = "running", "", &runtime.StartedAt, true
 	r.Port = runtime.LocalPort
-	if sample, err := m.docker.metrics(ctx, *r); err == nil {
+	if sample, err := m.collectMetrics(ctx, *r, m.docker.metrics); err == nil {
 		m.mu.Lock()
 		previous, ok := m.latest[r.ID]
 		m.latest[r.ID] = sample
@@ -693,7 +774,7 @@ func (m *Manager) reconcile(ctx context.Context, r *record) error {
 	}
 	r.CredentialsPending = current.Reveal
 	m.lanHosts[r.ID] = lanHosts
-	return m.save(*r)
+	return m.saveIfChangedLocked(*r)
 }
 
 func (m *Manager) start(ctx context.Context, r *record, exists bool) (containerState, error) {
@@ -742,4 +823,65 @@ func (m *Manager) allocatePort(r *record) error {
 		}
 	}
 	return errors.New("não há portas locais disponíveis")
+}
+
+func (m *Manager) clearRuntimeCacheLocked(id string) {
+	delete(m.hbaReady, id)
+	delete(m.legacyClean, id)
+	m.invalidateTunnelCacheLocked(id)
+}
+
+func (m *Manager) invalidateTunnelCacheLocked(id string) {
+	for key := range m.tunnelCache {
+		if key.id == id {
+			delete(m.tunnelCache, key)
+		}
+	}
+}
+
+func (m *Manager) saveIfChangedLocked(r record) error {
+	raw, err := r.encode()
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(raw, m.lastSaved[r.ID]) {
+		return nil
+	}
+	if _, err = m.db.Exec("UPDATE hosted_databases SET data=? WHERE id=?", raw, r.ID); err != nil {
+		delete(m.lastSaved, r.ID)
+		return err
+	}
+	if m.lastSaved == nil {
+		m.lastSaved = map[string][]byte{}
+	}
+	m.lastSaved[r.ID] = raw
+	return nil
+}
+
+const storageMeasureInterval = 5 * time.Minute
+
+func (m *Manager) collectMetrics(ctx context.Context, r record, collect func(context.Context, record, bool) (Metric, error)) (Metric, error) {
+	now := time.Now()
+	m.mu.Lock()
+	cached, hasStorage := m.lastStorage[r.ID]
+	measureStorage := !hasStorage || now.Sub(cached.at) >= storageMeasureInterval
+	m.mu.Unlock()
+
+	sample, err := collect(ctx, r, measureStorage)
+	if err != nil {
+		return Metric{}, err
+	}
+
+	m.mu.Lock()
+	if sample.Storage != nil {
+		if m.lastStorage == nil {
+			m.lastStorage = map[string]storageSample{}
+		}
+		m.lastStorage[r.ID] = storageSample{at: now, bytes: *sample.Storage}
+	} else if cached, ok := m.lastStorage[r.ID]; ok {
+		bytes := cached.bytes
+		sample.Storage = &bytes
+	}
+	m.mu.Unlock()
+	return sample, nil
 }
