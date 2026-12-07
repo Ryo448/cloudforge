@@ -594,7 +594,7 @@ export default function App() {
             </div>
             <div className="sidebar-version">
               <span>Cloudforge</span>
-              <span>v3.1.1</span>
+              <span>v{import.meta.env.VITE_APP_VERSION}</span>
             </div>
           </div>
         </aside>
