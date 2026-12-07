@@ -669,3 +669,52 @@ func TestChangeUsernameEndpoint(t *testing.T) {
 		t.Fatalf("new username login failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestCloudflareProtocolEndpoint(t *testing.T) {
+	t.Setenv("CLOUDFORGE_TUNNEL_PROTOCOL", "")
+	s := fixture(t)
+	if err := s.Auth.Bootstrap("admin", "a-long-test-password"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default status exposes http2.
+	w := invoke(s, true, "GET", "/api/cloudflare/status", "", "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status failed: %d %s", w.Code, w.Body.String())
+	}
+	var st map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st["protocol"] != "http2" || st["protocolOverriddenByEnv"] != false {
+		t.Fatalf("unexpected default cloudflare status protocol: %+v", st)
+	}
+
+	// Invalid protocol is rejected.
+	w = invoke(s, true, "POST", "/api/cloudflare/protocol", `{"protocol":"ftp"}`, "", "", nil)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid protocol, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Valid protocol updates config and /api/cloudflare/status.
+	w = invoke(s, true, "POST", "/api/cloudflare/protocol", `{"protocol":"auto"}`, "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/cloudflare/protocol failed: %d %s", w.Code, w.Body.String())
+	}
+	var cfg model.CloudConfig
+	if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Protocol != "auto" {
+		t.Fatalf("expected returned config protocol=auto, got %+v", cfg)
+	}
+
+	w = invoke(s, true, "GET", "/api/cloudflare/status", "", "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status failed after update: %d %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &st)
+	if st["protocol"] != "auto" {
+		t.Fatalf("expected updated status protocol=auto, got %+v", st)
+	}
+}

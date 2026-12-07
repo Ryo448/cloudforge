@@ -1,0 +1,232 @@
+.protocol-section .section-heading {
+  flex-wrap: wrap;
+}
+
+.protocol-active-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #0e1116;
+  color: #dce2ec;
+  font-family:
+    "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.protocol-env-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid rgba(247, 185, 85, 0.32);
+  border-radius: 8px;
+  background: rgba(247, 185, 85, 0.08);
+  color: #f7d99d;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.protocol-env-note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--amber);
+}
+
+.protocol-env-note code {
+  font-family:
+    "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: #ffffff;
+}
+
+.protocol-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.protocol-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0e1116;
+  cursor: pointer;
+  transition:
+    border-color 150ms ease,
+    background 150ms ease;
+}
+
+.protocol-option:hover {
+  border-color: #3a4356;
+  background: #12161e;
+}
+
+.protocol-option.is-selected {
+  border-color: var(--accent);
+  background: rgba(255, 122, 26, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 122, 26, 0.14);
+}
+
+.protocol-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.protocol-option input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.protocol-option-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.protocol-option-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.protocol-radio-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid #596378;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-color 150ms ease;
+}
+
+.protocol-option.is-selected .protocol-radio-dot {
+  border-color: var(--accent);
+}
+
+.protocol-radio-dot::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0;
+  transform: scale(0.6);
+  transition:
+    opacity 150ms ease,
+    transform 150ms ease;
+}
+
+.protocol-option.is-selected .protocol-radio-dot::after {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.protocol-option-title strong {
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.protocol-tag {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #1a1f29;
+  border: 1px solid #2a3140;
+  color: #cbd3e0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.protocol-tag.is-default {
+  background: #2c1b12;
+  border-color: rgba(255, 122, 26, 0.35);
+  color: #ffb27a;
+}
+
+.protocol-transport {
+  font-family:
+    "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.protocol-summary {
+  margin: 0;
+  color: #dce2ec;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.protocol-details {
+  margin: 0;
+  padding: 10px 0 0;
+  border-top: 1px solid #1d222d;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.protocol-detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.protocol-detail-row dt {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.protocol-detail-row dd {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #c7d0df;
+}
+
+.protocol-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.protocol-footer .muted {
+  margin: 0;
+  font-size: 12px;
+}
+
+.protocol-footer .actions {
+  margin-top: 0;
+}
+
+@media (max-width: 960px) {
+  .protocol-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -235,7 +235,7 @@ func (s *Server) Local(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "api/health" && r.Method == "GET" {
-		write(w, 200, map[string]any{"ok": true, "service": "cloudforge", "version": AppVersion, "apiVersion": 11, "binarySHA256": s.BinarySHA256, "pid": os.Getpid(), "lifecycle": s.Shutdown != nil})
+		write(w, 200, map[string]any{"ok": true, "service": "cloudforge", "version": AppVersion, "apiVersion": 12, "binarySHA256": s.BinarySHA256, "pid": os.Getpid(), "lifecycle": s.Shutdown != nil})
 		return
 	}
 	if path == "api/shutdown" && r.Method == "POST" && s.Shutdown != nil {
@@ -473,6 +473,22 @@ func (s *Server) Local(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg, err := s.Cloud.RepublishPanel(r.Context(), body.Domain, body.Subdomain)
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		write(w, 200, cfg)
+		return
+	}
+	if path == "api/cloudflare/protocol" && r.Method == "POST" {
+		var body struct {
+			Protocol string `json:"protocol"`
+		}
+		if err := decode(w, r, &body); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		cfg, err := s.Cloud.SetProtocol(body.Protocol)
 		if err != nil {
 			fail(w, 400, err)
 			return

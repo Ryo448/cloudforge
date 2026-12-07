@@ -76,6 +76,7 @@ type CloudConfig struct {
 	AdminHost          string `json:"adminHost"`
 	TunnelID           string `json:"tunnelId"`
 	Name               string `json:"name"`
+	Protocol           string `json:"protocol,omitempty"`
 	PanelDisabled      bool   `json:"panelDisabled,omitempty"`
 	RetiredAdminHost   string `json:"retiredAdminHost,omitempty"`
 	RetiredAdminZoneID string `json:"retiredAdminZoneId,omitempty"`

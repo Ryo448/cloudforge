@@ -1,21 +1,99 @@
 import { t, translateMessage } from "../../../packages/ui/i18n";
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
   Cloud,
   Copy,
   Globe,
+  Network,
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
 import type {
   BrowserLogin,
+  CloudflareProtocol,
   CloudStatus,
   Snapshot,
 } from "../../../packages/shared-types";
 import { ErrorMessage, Spinner } from "../../../packages/ui";
 import { api, message } from "./api";
+import "./cloudflare-protocol.css";
+
+interface ProtocolOption {
+  value: CloudflareProtocol;
+  label: string;
+  badge: string;
+  isDefault?: boolean;
+  transport: string;
+  summary: string;
+  strengths: string;
+  caveats: string;
+  bestFor: string;
+}
+
+const protocolOptions: readonly ProtocolOption[] = [
+  {
+    value: "http2",
+    label: "HTTP/2",
+    badge: "Padrão",
+    isDefault: true,
+    transport: "TCP · 443",
+    summary:
+      "Conexões TCP multiplexadas pela mesma porta usada por sites HTTPS comuns.",
+    strengths:
+      "Máxima compatibilidade com roteadores domésticos, CGNAT, firewalls corporativos e operadoras que restringem UDP.",
+    caveats:
+      "Sob perda de pacotes ou oscilação de rota, um pacote perdido atrasa os demais fluxos da mesma conexão (Head-of-Line Blocking).",
+    bestFor:
+      "Redes restritas, CGNAT ou quando você prioriza máxima previsibilidade de conexão.",
+  },
+  {
+    value: "auto",
+    label: "Automático",
+    badge: "QUIC com fallback",
+    transport: "UDP 7844 → TCP 443",
+    summary:
+      "Padrão oficial da Cloudflare: tenta conectar usando QUIC primeiro e alterna para HTTP/2 se a rede bloquear UDP.",
+    strengths:
+      "Une a velocidade e o isolamento de fluxos do QUIC com retorno automático para HTTP/2 em redes restritas.",
+    caveats:
+      "Se a operadora não bloquear UDP, mas limitar ou degradar pacotes UDP, o túnel pode permanecer em QUIC degradado.",
+    bestFor: "Melhor equilíbrio geral para conexões de fibra estáveis com UDP.",
+  },
+  {
+    value: "quic",
+    label: "QUIC",
+    badge: "UDP / HTTP/3",
+    transport: "UDP · 7844",
+    summary:
+      "Força o uso exclusivo de QUIC sobre UDP, sem alternar para HTTP/2.",
+    strengths:
+      "Fluxos independentes (perda em uma imagem não trava chamadas de API), menor latência e recuperação mais rápida após oscilações da Edge.",
+    caveats:
+      "Exige a porta UDP 7844 liberada até a Cloudflare; se a rede bloquear UDP, o túnel não conectará até trocar o protocolo.",
+    bestFor:
+      "Conexões com suporte UDP validado buscando menor latência e menos engasgos sob micro-perdas.",
+  },
+];
+
+function protocolLabel(value: CloudflareProtocol) {
+  return (
+    protocolOptions.find((option) => option.value === value)?.label ?? "HTTP/2"
+  );
+}
+
+function protocolActiveBadge(value: CloudflareProtocol) {
+  switch (value) {
+    case "auto":
+      return "Automático · QUIC → HTTP/2";
+    case "quic":
+      return "QUIC · UDP 7844";
+    default:
+      return "HTTP/2 · TCP 443";
+  }
+}
 
 export function CloudflarePage({
   state,
@@ -38,6 +116,11 @@ export function CloudflarePage({
   const [republishSubdomain, setRepublishSubdomain] = useState("painel");
   const [republishConfirmed, setRepublishConfirmed] = useState(false);
   const config = status?.configuration || state.cloudflare;
+  const savedProtocol: CloudflareProtocol = config.protocol || "http2";
+  const [selectedProtocol, setSelectedProtocol] =
+    useState<CloudflareProtocol>(savedProtocol);
+  const activeProtocol: CloudflareProtocol = status?.protocol || savedProtocol;
+  const envOverridden = status?.protocolOverriddenByEnv === true;
   const isSecondary = state.cluster?.role === "secondary";
   const primaryPanelUrl = state.cluster?.primaryUrl || "";
   const panelDisabled = config.panelDisabled === true;
@@ -58,6 +141,10 @@ export function CloudflarePage({
     setBrowser(next.browser);
     setDomains(choices);
   }
+
+  useEffect(() => {
+    setSelectedProtocol(savedProtocol);
+  }, [savedProtocol]);
 
   useEffect(() => {
     void refresh().catch((e) => setError(message(e)));
@@ -143,6 +230,27 @@ export function CloudflarePage({
       await refresh();
       onChanged();
       setNotice("Painel independente republicado.");
+    });
+  }
+
+  function saveProtocol(targetProtocol: CloudflareProtocol) {
+    void run("protocol", async () => {
+      await api("POST", "/api/cloudflare/protocol", {
+        protocol: targetProtocol,
+      });
+      await refresh();
+      onChanged();
+      setNotice(
+        config.tunnelId
+          ? t(
+              "Protocolo alterado para {0}. O túnel está reconectando.",
+              t(protocolLabel(targetProtocol)),
+            )
+          : t(
+              "Protocolo padrão salvo ({0}).",
+              t(protocolLabel(targetProtocol)),
+            ),
+      );
     });
   }
 
@@ -595,6 +703,121 @@ export function CloudflarePage({
             </button>
           </>
         )}
+      </section>
+      <section className="settings-section protocol-section">
+        <div className="section-heading">
+          <div>
+            <h2>{t("Tipo de conexão do túnel")}</h2>
+            <p className="muted">
+              {t(
+                "Define como o cloudflared transporta os dados entre este computador e a Edge da Cloudflare. O padrão atual do Cloudforge é HTTP/2.",
+              )}
+            </p>
+          </div>
+          <span className="protocol-active-badge">
+            <Network size={13} />
+            {t("Em uso: {0}", t(protocolActiveBadge(activeProtocol)))}
+          </span>
+        </div>
+        {envOverridden && (
+          <div className="protocol-env-note" role="status">
+            <AlertTriangle size={16} />
+            <span>
+              {t(
+                "A variável de ambiente CLOUDFORGE_TUNNEL_PROTOCOL está ativa e sobrescreve o protocolo salvo ({0}) enquanto estiver definida.",
+                t(protocolLabel(activeProtocol)),
+              )}
+            </span>
+          </div>
+        )}
+        <div
+          className="protocol-grid"
+          role="radiogroup"
+          aria-label={t("Tipo de conexão do túnel")}
+        >
+          {protocolOptions.map((option) => {
+            const selected = selectedProtocol === option.value;
+            return (
+              <label
+                key={option.value}
+                className={`protocol-option${selected ? " is-selected" : ""}`}
+              >
+                <input
+                  type="radio"
+                  name="cloudflare-tunnel-protocol"
+                  value={option.value}
+                  checked={selected}
+                  disabled={!!busy}
+                  onChange={() => setSelectedProtocol(option.value)}
+                />
+                <div className="protocol-option-head">
+                  <div className="protocol-option-title">
+                    <span className="protocol-radio-dot" aria-hidden="true" />
+                    <strong>{t(option.label)}</strong>
+                    <span
+                      className={`protocol-tag${option.isDefault ? " is-default" : ""}`}
+                    >
+                      {t(option.badge)}
+                    </span>
+                  </div>
+                  <span className="protocol-transport">{option.transport}</span>
+                </div>
+                <p className="protocol-summary">{t(option.summary)}</p>
+                <dl className="protocol-details">
+                  <div className="protocol-detail-row">
+                    <dt>{t("Pontos fortes")}</dt>
+                    <dd>{t(option.strengths)}</dd>
+                  </div>
+                  <div className="protocol-detail-row">
+                    <dt>{t("Pontos de atenção")}</dt>
+                    <dd>{t(option.caveats)}</dd>
+                  </div>
+                  <div className="protocol-detail-row">
+                    <dt>{t("Quando escolher")}</dt>
+                    <dd>{t(option.bestFor)}</dd>
+                  </div>
+                </dl>
+              </label>
+            );
+          })}
+        </div>
+        <div className="protocol-footer">
+          <p className="muted">
+            {config.tunnelId
+              ? t(
+                  "Alterar o protocolo reconecta o túnel por alguns segundos. Domínios e rotas não são alterados.",
+                )
+              : t(
+                  "A escolha será aplicada automaticamente quando o túnel for criado.",
+                )}
+          </p>
+          <div className="actions">
+            {(savedProtocol !== "http2" || selectedProtocol !== "http2") && (
+              <button
+                type="button"
+                className="button"
+                disabled={!!busy}
+                onClick={() => {
+                  setSelectedProtocol("http2");
+                  if (savedProtocol !== "http2") {
+                    saveProtocol("http2");
+                  }
+                }}
+              >
+                {t("Restaurar padrão (HTTP/2)")}
+              </button>
+            )}
+            <button
+              type="button"
+              className="button primary"
+              disabled={!!busy || selectedProtocol === savedProtocol}
+              onClick={() => saveProtocol(selectedProtocol)}
+            >
+              {busy === "protocol" ? <Spinner /> : <Check size={16} />}{" "}
+              {t("Salvar protocolo")}
+            </button>
+          </div>
+        </div>
       </section>
       {!!status?.pendingOperations?.length && (
         <section className="settings-section">

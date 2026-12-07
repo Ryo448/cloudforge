@@ -38,7 +38,7 @@ const profileDir = path.join(dataDir, "electron");
 require("node:fs").mkdirSync(profileDir, { recursive: true });
 app.setPath("userData", profileDir);
 const address = "http://127.0.0.1:28931";
-const coreAPIVersion = 11;
+const coreAPIVersion = 12;
 const appVersion = require("../package.json").version;
 const coreManager = createCoreManager({
   binary: path.join(
@@ -434,7 +434,7 @@ const routes = [
   ],
   [
     "POST",
-    /^\/api\/(setup|projects|projects\/inspect|username|password|autostart|cloudflare\/(login|cancel-login|provision|verify|recover|panel-domain|retry-panel-cleanup|republish-panel)|cluster\/(primary\/enable|invites|link|unlink-cancel))$/,
+    /^\/api\/(setup|projects|projects\/inspect|username|password|autostart|cloudflare\/(login|cancel-login|provision|verify|recover|panel-domain|retry-panel-cleanup|republish-panel|protocol)|cluster\/(primary\/enable|invites|link|unlink-cancel))$/,
   ],
   ["PATCH", /^\/api\/cluster\/profile$/],
   ["POST", /^\/api\/cluster\/nodes\/[A-Za-z0-9_-]+\/(approve|reject)$/],

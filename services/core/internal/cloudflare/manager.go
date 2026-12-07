@@ -61,14 +61,35 @@ type statusCacheEntry struct {
 	checkedAt time.Time
 }
 
-func tunnelProtocol() string {
-	proto := strings.ToLower(strings.TrimSpace(os.Getenv("CLOUDFORGE_TUNNEL_PROTOCOL")))
+func NormalizeProtocol(value string) (string, bool) {
+	proto := strings.ToLower(strings.TrimSpace(value))
 	switch proto {
 	case "http2", "quic", "auto":
-		return proto
+		return proto, true
 	default:
-		return "http2"
+		return "", false
 	}
+}
+
+func envTunnelProtocol() (string, bool) {
+	return NormalizeProtocol(os.Getenv("CLOUDFORGE_TUNNEL_PROTOCOL"))
+}
+
+func tunnelProtocol() string {
+	if proto, ok := envTunnelProtocol(); ok {
+		return proto
+	}
+	return "http2"
+}
+
+func (m *Manager) effectiveProtocol(cfg model.CloudConfig) string {
+	if proto, ok := envTunnelProtocol(); ok {
+		return proto
+	}
+	if proto, ok := NormalizeProtocol(cfg.Protocol); ok {
+		return proto
+	}
+	return "http2"
 }
 
 func httpOriginRequest() map[string]any {
@@ -92,7 +113,7 @@ func (m *Manager) attachTunnelLogs(cmd *exec.Cmd) {
 }
 
 func (m *Manager) remoteRunCommand(binary, token string) *exec.Cmd {
-	cmd := exec.Command(binary, "--no-autoupdate", "tunnel", "--protocol", tunnelProtocol(), "run")
+	cmd := exec.Command(binary, "--no-autoupdate", "tunnel", "--protocol", m.effectiveProtocol(m.Config()), "run")
 	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
 	m.attachTunnelLogs(cmd)
 	return cmd
@@ -178,20 +199,60 @@ func (m *Manager) Status(ctx context.Context) map[string]any {
 	}
 	pending, _ := m.Store.PendingOperations()
 	panelPublished := !cfg.PanelDisabled && cfg.AdminHost != ""
+	_, envOverride := envTunnelProtocol()
 	return map[string]any{
-		"configuration":       cfg,
-		"status":              state,
-		"connected":           connected,
-		"tunnelHealthy":       connected,
-		"panelPublished":      panelPublished,
-		"panelCleanupPending": cfg.PanelCleanupError != "",
-		"panelCleanupError":   cfg.PanelCleanupError,
-		"retiredAdminHost":    cfg.RetiredAdminHost,
-		"pid":                 pid,
-		"lastError":           last,
-		"pendingOperations":   pending,
-		"browser":             m.BrowserStatus(),
+		"configuration":           cfg,
+		"status":                  state,
+		"connected":               connected,
+		"tunnelHealthy":           connected,
+		"protocol":                m.effectiveProtocol(cfg),
+		"protocolOverriddenByEnv": envOverride,
+		"panelPublished":          panelPublished,
+		"panelCleanupPending":     cfg.PanelCleanupError != "",
+		"panelCleanupError":       cfg.PanelCleanupError,
+		"retiredAdminHost":        cfg.RetiredAdminHost,
+		"pid":                     pid,
+		"lastError":               last,
+		"pendingOperations":       pending,
+		"browser":                 m.BrowserStatus(),
 	}
+}
+
+func (m *Manager) SetProtocol(protocol string) (model.CloudConfig, error) {
+	normalized, ok := NormalizeProtocol(protocol)
+	if !ok {
+		return model.CloudConfig{}, errors.New("protocolo inválido; escolha http2, quic ou auto")
+	}
+	if !m.op.TryLock() {
+		return model.CloudConfig{}, errors.New("operação Cloudflare em andamento")
+	}
+	defer m.op.Unlock()
+
+	m.mu.Lock()
+	old := m.cfg
+	wasRunning := m.cancel != nil
+	m.mu.Unlock()
+
+	prevEffective, prevOK := NormalizeProtocol(old.Protocol)
+	if !prevOK {
+		prevEffective = "http2"
+	}
+	next := old
+	next.Protocol = normalized
+	if err := m.Store.SaveCloudConfig(next); err != nil {
+		return old, err
+	}
+
+	m.mu.Lock()
+	m.cfg = next
+	m.statusCache = statusCacheEntry{}
+	m.mu.Unlock()
+
+	if wasRunning && prevEffective != normalized {
+		m.stopConnector()
+		m.Start()
+	}
+	return next, nil
 }
 
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -311,7 +372,7 @@ func (m *Manager) Provision(ctx context.Context, zoneID, sub string) (model.Clou
 	if e != nil {
 		return old, e
 	}
-	cfg := model.CloudConfig{AccountID: zone.Account.ID, ZoneID: zone.ID, Domain: zone.Name, AdminHost: host, Name: "cloudforge-" + m.Installation}
+	cfg := model.CloudConfig{AccountID: zone.Account.ID, ZoneID: zone.ID, Domain: zone.Name, AdminHost: host, Name: "cloudforge-" + m.Installation, Protocol: old.Protocol}
 	routes, e := m.Store.Routes()
 	if e != nil {
 		return old, e

@@ -414,3 +414,213 @@ func TestStatusCachingAndInvalidation(t *testing.T) {
 		t.Fatalf("expected 2 hook calls, got %d", got)
 	}
 }
+
+func TestSetProtocolValidationPersistenceAndRestart(t *testing.T) {
+	const id = "12345678-1234-4234-8234-123456789abc"
+	t.Setenv("CLOUDFORGE_TUNNEL_PROTOCOL", "")
+
+	dir := t.TempDir()
+	store, err := persistence.Open(filepath.Join(dir, "cloudforge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	m := New(store, dir, "http://127.0.0.1:28932", "set-protocol-test")
+	t.Cleanup(m.Stop)
+
+	// Default status before tunnel exists.
+	st := m.Status(context.Background())
+	if st["protocol"] != "http2" || st["protocolOverriddenByEnv"] != false {
+		t.Fatalf("unexpected default status protocol fields: %+v", st)
+	}
+
+	// Rejects invalid protocol values.
+	if _, err := m.SetProtocol("tcp"); err == nil {
+		t.Fatal("expected error for invalid protocol")
+	}
+
+	// Accepts case-insensitive valid protocols and persists even before tunnel is provisioned.
+	cfg, err := m.SetProtocol(" AUTO ")
+	if err != nil || cfg.Protocol != "auto" {
+		t.Fatalf("SetProtocol(AUTO) failed: %+v %v", cfg, err)
+	}
+	var persisted model.CloudConfig
+	if err := store.Setting("cloudflare", &persisted); err != nil || persisted.Protocol != "auto" {
+		t.Fatalf("expected persisted protocol=auto, got %+v err=%v", persisted, err)
+	}
+
+	// Configure a local tunnel with fake cert & helper executable to test restart behavior.
+	if err := os.MkdirAll(filepath.Dir(certPath(m.localHome())), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "ARGO TUNNEL TOKEN", Bytes: []byte(`{"accountID":"0123456789abcdef0123456789abcdef","zoneID":"abcdef0123456789abcdef0123456789","apiToken":"fixture"}`)})
+	if err := os.WriteFile(certPath(m.localHome()), cert, 0600); err != nil {
+		t.Fatal(err)
+	}
+	localCfg := model.CloudConfig{
+		Mode:      "local",
+		AccountID: "0123456789abcdef0123456789abcdef",
+		ZoneID:    "abcdef0123456789abcdef0123456789",
+		Domain:    "example.com",
+		AdminHost: "panel.example.com",
+		TunnelID:  id,
+		Name:      "cloudforge-set-protocol",
+		Protocol:  "auto",
+	}
+	if err := store.SaveCloudConfig(localCfg); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.cfg = localCfg
+	m.mu.Unlock()
+
+	// Verify localRun and remoteRunCommand honor saved cfg.Protocol.
+	localCmd, err := m.localRun("cloudflared", m.Config())
+	if err != nil {
+		t.Fatalf("localRun failed: %v", err)
+	}
+	if idx := slices.Index(localCmd.Args, "--protocol"); idx < 0 || localCmd.Args[idx+1] != "auto" {
+		t.Fatalf("expected localRun --protocol auto, got %v", localCmd.Args)
+	}
+	remoteCmd := m.remoteRunCommand("cloudflared", "tok")
+	if idx := slices.Index(remoteCmd.Args, "--protocol"); idx < 0 || remoteCmd.Args[idx+1] != "auto" {
+		t.Fatalf("expected remoteRunCommand --protocol auto, got %v", remoteCmd.Args)
+	}
+
+	// Env override takes precedence and sets protocolOverriddenByEnv=true.
+	t.Setenv("CLOUDFORGE_TUNNEL_PROTOCOL", "quic")
+	st = m.Status(context.Background())
+	if st["protocol"] != "quic" || st["protocolOverriddenByEnv"] != true {
+		t.Fatalf("expected env override quic, got %+v", st)
+	}
+	remoteEnvCmd := m.remoteRunCommand("cloudflared", "tok")
+	if idx := slices.Index(remoteEnvCmd.Args, "--protocol"); idx < 0 || remoteEnvCmd.Args[idx+1] != "quic" {
+		t.Fatalf("expected env override --protocol quic, got %v", remoteEnvCmd.Args)
+	}
+	t.Setenv("CLOUDFORGE_TUNNEL_PROTOCOL", "")
+
+	// Simulate an active connector to verify SetProtocol restarts only when protocol changes.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binName := "cloudflared"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(dir, "bin", binName)
+	if err := os.MkdirAll(filepath.Dir(binPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := os.OpenFile(binPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0700)
+	if err != nil {
+		src.Close()
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	src.Close()
+	dst.Close()
+	if copyErr != nil {
+		t.Fatal(copyErr)
+	}
+
+	t.Setenv("CLOUDFORGE_TEST_CLOUDFLARED_HELPER", "1")
+	m.Start()
+
+	logPath := filepath.Join(dir, "cloudflared.log")
+	waitForLog := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if data, err := os.ReadFile(logPath); err == nil && strings.Contains(string(data), substr) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		data, _ := os.ReadFile(logPath)
+		t.Fatalf("timed out waiting for %q in cloudflared.log:\n%s", substr, string(data))
+	}
+
+	waitForLog("--protocol auto")
+
+	// Setting the same protocol should NOT stop/restart the active connector.
+	m.mu.Lock()
+	cancelBefore := m.done
+	m.mu.Unlock()
+	if _, err := m.SetProtocol("auto"); err != nil {
+		t.Fatalf("SetProtocol(auto) unchanged failed: %v", err)
+	}
+	m.mu.Lock()
+	cancelAfter := m.done
+	m.mu.Unlock()
+	if cancelBefore != cancelAfter {
+		t.Fatal("unchanged SetProtocol restarted the connector unnecessarily")
+	}
+
+	// Changing to quic should restart the connector with --protocol quic.
+	if _, err := m.SetProtocol("quic"); err != nil {
+		t.Fatalf("SetProtocol(quic) failed: %v", err)
+	}
+	waitForLog("--protocol quic")
+	m.Stop()
+}
+
+func TestProvisionLocalPreservesProtocol(t *testing.T) {
+	const account = "0123456789abcdef0123456789abcdef"
+	const zone = "abcdef0123456789abcdef0123456789"
+	const id = "12345678-1234-4234-8234-123456789abc"
+
+	dir := t.TempDir()
+	store, err := persistence.Open(filepath.Join(dir, "cloudforge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	m := New(store, dir, "http://127.0.0.1:28932", "preserve-proto")
+	t.Cleanup(m.Stop)
+	if _, err := m.SetProtocol("quic"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(certPath(m.localHome())), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "ARGO TUNNEL TOKEN", Bytes: []byte(`{"accountID":"` + account + `","zoneID":"` + zone + `","apiToken":"fixture"}`)})
+	if err := os.WriteFile(certPath(m.localHome()), cert, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.localHome(), "selected-zone.json"), []byte(`{"ID":"`+zone+`","Name":"example.com"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.runLocalCLI = func(_ context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "list --name cloudforge-preserve-proto --output json":
+			return []byte("null\n"), nil
+		case "create cloudforge-preserve-proto":
+			if err := os.MkdirAll(filepath.Dir(m.credentials(id)), 0700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(m.credentials(id), []byte("fixture"), 0600); err != nil {
+				return nil, err
+			}
+			return []byte("Created tunnel " + id), nil
+		case "route dns " + id + " painel.example.com":
+			return []byte("Added CNAME painel.example.com which will route to this tunnel"), nil
+		default:
+			return nil, fmt.Errorf("unexpected CLI args: %v", args)
+		}
+	}
+
+	cfg, err := m.ProvisionLocal(context.Background(), "example.com", "painel")
+	if err != nil {
+		t.Fatalf("ProvisionLocal failed: %v", err)
+	}
+	if cfg.Protocol != "quic" {
+		t.Fatalf("expected ProvisionLocal to preserve protocol=quic, got %q", cfg.Protocol)
+	}
+}

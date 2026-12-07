@@ -281,7 +281,8 @@ func (m *Manager) ProvisionLocal(ctx context.Context, domain, sub string) (model
 		return model.CloudConfig{}, errors.New("operação Cloudflare em andamento")
 	}
 	defer m.op.Unlock()
-	if old := m.Config(); old.TunnelID != "" {
+	old := m.Config()
+	if old.TunnelID != "" {
 		return old, errors.New("já existe um túnel configurado")
 	}
 	status := m.BrowserStatus()
@@ -300,7 +301,7 @@ func (m *Manager) ProvisionLocal(ctx context.Context, domain, sub string) (model
 	if err != nil {
 		return model.CloudConfig{}, err
 	}
-	cfg := model.CloudConfig{Mode: "local", AccountID: cert.AccountID, ZoneID: cert.ZoneID, Domain: domain, AdminHost: host, Name: "cloudforge-" + m.Installation}
+	cfg := model.CloudConfig{Mode: "local", AccountID: cert.AccountID, ZoneID: cert.ZoneID, Domain: domain, AdminHost: host, Name: "cloudforge-" + m.Installation, Protocol: old.Protocol}
 	cfg.TunnelID, err = m.localTunnel(ctx, cfg.Name)
 	if err == nil {
 		err = m.localDNS(ctx, cfg, host)
@@ -355,7 +356,7 @@ func (m *Manager) localRun(binary string, cfg model.CloudConfig) (*exec.Cmd, err
 	if err := os.WriteFile(config, []byte(contents.String()), 0600); err != nil {
 		return nil, err
 	}
-	args := []string{"--no-autoupdate", "tunnel", "--protocol", tunnelProtocol()}
+	args := []string{"--no-autoupdate", "tunnel", "--protocol", m.effectiveProtocol(cfg)}
 	if addr, err := reserveLoopbackAddr(); err == nil {
 		m.mu.Lock()
 		m.localMetricsAddr = addr

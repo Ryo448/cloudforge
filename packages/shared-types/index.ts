@@ -58,6 +58,8 @@ export interface System {
   internet: boolean;
   errors: string[];
 }
+export type CloudflareProtocol = "http2" | "quic" | "auto";
+
 export interface CloudConfig {
   mode?: "local";
   accountId: string;
@@ -66,6 +68,7 @@ export interface CloudConfig {
   adminHost: string;
   tunnelId: string;
   name: string;
+  protocol?: CloudflareProtocol;
   panelDisabled?: boolean;
   retiredAdminHost?: string;
   retiredAdminZoneId?: string;
@@ -222,6 +225,8 @@ export interface CloudStatus {
   status: string;
   connected: boolean;
   tunnelHealthy?: boolean;
+  protocol?: CloudflareProtocol;
+  protocolOverriddenByEnv?: boolean;
   panelPublished?: boolean;
   panelCleanupPending?: boolean;
   panelCleanupError?: string;
